@@ -11,6 +11,15 @@ A Hermes Agent context engine plugin that keeps one permanent conversation (such
 - When the gap (or optional quiet-hours/overnight boundary) is reached and nothing is pending, replaces the active working context with a short deterministic handoff (or empty when nothing is open) via Hermes's standard in-place compaction commit. Older turns stay in the same session, stay visible in history, and become searchable via `session_search`.
 - Fails open: any error in fresh-context logic leaves the conversation untouched.
 
+## Install
+
+```bash
+hermes plugins install frendo22/hermes-fresh-context
+hermes plugins enable fresh-context
+```
+
+Then set the configuration below and restart the gateway. Tested on Hermes Agent 0.23.4.
+
 ## Configuration
 
 Add to the target profile's `config.yaml`:
@@ -31,3 +40,20 @@ fresh_context:
 ```
 
 Set `context.engine: "compressor"` to disable and return to the built-in compressor.
+
+## What it touches
+
+- No network calls, no shell commands, no background processes, no credentials, no telemetry.
+- Reads only the active conversation and Hermes's in-process state for pending work (background processes, delegated subagents, approvals, clarify prompts).
+- The handoff is built deterministically from the conversation, with no extra model call.
+- It wraps the built-in `ContextCompressor` and reads a few Hermes internals that are not yet part of the public plugin API, so a Hermes release can break it. It fails open when that happens.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+## License
+
+MIT

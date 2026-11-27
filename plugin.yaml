@@ -1,4 +1,6 @@
 name: fresh-context
 version: 0.1.0
 description: Start model working context fresh after an idle break without forking the conversation.
-author: local
+author: frendo22
+requires_hermes: ">=0.23.4"
+license: MIT
