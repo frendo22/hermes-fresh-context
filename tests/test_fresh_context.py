@@ -911,11 +911,18 @@ class TestFreshContextEngine(unittest.TestCase):
             self.assertIn("promised", desc)
             self.assertIn("memory", desc)
             self.assertIn("resolve", desc)
+            self.assertIn("full text", desc)
+            self.assertIn("shortened", desc)
             self.assertIn("200 characters", desc)
+            self.assertIn("4000 characters", desc)
             self.assertIn("200 characters", schemas_a[0]["parameters"]["properties"]["text"]["description"])
+            self.assertIn("4000 characters", schemas_a[0]["parameters"]["properties"]["text"]["description"])
 
             custom_engine, _, _ = _make_engine(
-                config=FreshContextConfig(open_items_max_item_chars=120),
+                config=FreshContextConfig(
+                    open_items_max_item_chars=120,
+                    open_items_max_stored_chars=2500,
+                ),
                 storage_dir=storage,
                 clock=lambda: t_box[0],
             )
@@ -923,7 +930,9 @@ class TestFreshContextEngine(unittest.TestCase):
             custom_b = custom_engine.get_tool_schemas()
             self.assertEqual(json.dumps(custom_a, sort_keys=True), json.dumps(custom_b, sort_keys=True))
             self.assertIn("120 characters", custom_a[0]["description"])
+            self.assertIn("2500 characters", custom_a[0]["description"])
             self.assertIn("120 characters", custom_a[0]["parameters"]["properties"]["text"]["description"])
+            self.assertIn("2500 characters", custom_a[0]["parameters"]["properties"]["text"]["description"])
 
             listed_empty = json.loads(engine.handle_tool_call("open_items", {"action": "list"}))
             self.assertTrue(listed_empty["ok"])
@@ -1134,7 +1143,7 @@ class TestFreshContextEngine(unittest.TestCase):
             self.assertEqual(out_3[0]["role"], "assistant")
 
     def test_open_items_caps_age_limit_and_renewal(self) -> None:
-        """Verify max_items cap, max_item_chars truncation, age limit expiry, and renewal."""
+        """Verify max_items cap, full-text storage vs hard cap, age limit expiry, and renewal."""
         t0: float = 1_700_000_000.0
         t_box: list[float] = [t0]
 
@@ -1144,21 +1153,20 @@ class TestFreshContextEngine(unittest.TestCase):
                 gap_minutes=180,
                 open_items_max_items=2,
                 open_items_max_item_chars=30,
+                open_items_max_stored_chars=80,
                 open_items_max_age_days=14.0,
             )
             engine, _, _ = _make_engine(config=cfg, storage_dir=storage, clock=lambda: t_box[0])
             engine.on_session_start("sid-cap", conversation_id="conv-cap")
 
-            long_res = json.loads(
-                engine.handle_tool_call(
-                    "open_items",
-                    {"action": "add", "text": "A very long open item description that exceeds thirty characters"},
-                )
+            # Exceeds handoff display cap (30) but stays under hard storage cap (80): stored in full.
+            medium_text: str = "A very long open item description that exceeds thirty characters"
+            medium_res = json.loads(
+                engine.handle_tool_call("open_items", {"action": "add", "text": medium_text})
             )
-            self.assertTrue(long_res["ok"])
-            self.assertTrue(long_res["truncated"])
-            self.assertLessEqual(len(long_res["item"]["text"]), 30)
-            self.assertTrue(long_res["item"]["text"].endswith("..."))
+            self.assertTrue(medium_res["ok"])
+            self.assertFalse(medium_res["truncated"])
+            self.assertEqual(medium_res["item"]["text"], medium_text)
 
             second_res = json.loads(
                 engine.handle_tool_call("open_items", {"action": "add", "text": "Second open item"})
@@ -1207,6 +1215,7 @@ class TestFreshContextEngine(unittest.TestCase):
                     "enabled": False,
                     "max_items": 7,
                     "max_item_chars": 120,
+                    "max_stored_chars": 5000,
                     "max_age_days": 30,
                 }
             }
@@ -1214,6 +1223,7 @@ class TestFreshContextEngine(unittest.TestCase):
         self.assertFalse(cfg_nested.open_items_enabled)
         self.assertEqual(cfg_nested.open_items_max_items, 7)
         self.assertEqual(cfg_nested.open_items_max_item_chars, 120)
+        self.assertEqual(cfg_nested.open_items_max_stored_chars, 5000)
         self.assertEqual(cfg_nested.open_items_max_age_days, 30.0)
 
         cfg_shorthand = FreshContextConfig.from_mapping({"open_items": False})
@@ -1224,12 +1234,14 @@ class TestFreshContextEngine(unittest.TestCase):
                 "open_items_enabled": True,
                 "open_items_max_items": 5,
                 "open_items_max_item_chars": 80,
+                "open_items_max_stored_chars": 2500,
                 "open_items_max_age_days": 0,
             }
         )
         self.assertTrue(cfg_flat.open_items_enabled)
         self.assertEqual(cfg_flat.open_items_max_items, 5)
         self.assertEqual(cfg_flat.open_items_max_item_chars, 80)
+        self.assertEqual(cfg_flat.open_items_max_stored_chars, 2500)
         self.assertEqual(cfg_flat.open_items_max_age_days, 0.0)
 
         t0: float = 1_700_000_000.0
@@ -1414,6 +1426,7 @@ class TestFreshContextEngine(unittest.TestCase):
                 "open_items": {
                     "max_items": float("inf"),
                     "max_item_chars": float("-inf"),
+                    "max_stored_chars": float("nan"),
                     "max_age_days": float("nan"),
                 },
             }
@@ -1422,6 +1435,7 @@ class TestFreshContextEngine(unittest.TestCase):
         self.assertIsNone(cfg_inf.overnight_reset_hour)
         self.assertEqual(cfg_inf.open_items_max_items, 20)
         self.assertEqual(cfg_inf.open_items_max_item_chars, 200)
+        self.assertEqual(cfg_inf.open_items_max_stored_chars, 4000)
         self.assertEqual(cfg_inf.open_items_max_age_days, 14.0)
 
         with tempfile.TemporaryDirectory(prefix="hermes-fresh-ctx-edge-") as tmp_dir:
@@ -1454,7 +1468,7 @@ class TestFreshContextEngine(unittest.TestCase):
                             f"Worker {worker_idx} item {j}",
                             now=t0 + worker_idx * 10 + j,
                             max_items=20,
-                            max_item_chars=200,
+                            max_stored_chars=4000,
                             max_age_days=14.0,
                         )
                         if not res.get("ok"):
@@ -1478,6 +1492,271 @@ class TestFreshContextEngine(unittest.TestCase):
             engine._hermes_cfg = {"compression": {"threshold": 0.65}}
             cloned = engine.clone_for_agent()
             self.assertEqual(cloned._hermes_cfg, {"compression": {"threshold": 0.65}})
+
+    def test_open_items_full_text_storage_list_and_handoff_item_shortening(self) -> None:
+        """Verify full text is stored and returned by list while handoff shortens past max_item_chars."""
+        t0: float = 1_700_000_000.0
+        t_next: float = t0 + 4 * 3600
+
+        with tempfile.TemporaryDirectory(prefix="hermes-fresh-ctx-fulltext-") as tmp_dir:
+            storage = Path(tmp_dir)
+            cfg = FreshContextConfig(
+                gap_minutes=180,
+                max_handoff_chars=1200,
+                open_items_max_item_chars=80,
+                open_items_max_stored_chars=4000,
+            )
+            engine, _, _ = _make_engine(config=cfg, storage_dir=storage, clock=lambda: t0)
+            engine.on_session_start("sid-full", conversation_id="conv-full")
+
+            long_decision: str = (
+                "Decided on option B for #41: draft the follow-up comment covering "
+                "backward compatibility, migration notes, and exact rollback steps before merging."
+            )
+            self.assertGreater(len(long_decision), 80)
+
+            added = json.loads(
+                engine.handle_tool_call("open_items", {"action": "add", "text": long_decision})
+            )
+            self.assertTrue(added["ok"])
+            self.assertFalse(added["truncated"])
+            self.assertEqual(added["item"]["text"], long_decision)
+
+            short_item: str = "Send invoice on Monday"
+            added_short = json.loads(
+                engine.handle_tool_call("open_items", {"action": "add", "text": short_item})
+            )
+            self.assertTrue(added_short["ok"])
+            self.assertFalse(added_short["truncated"])
+
+            listed = json.loads(engine.handle_tool_call("open_items", {"action": "list"}))
+            self.assertTrue(listed["ok"])
+            self.assertEqual(listed["items"][0]["text"], long_decision)
+            self.assertEqual(listed["items"][1]["text"], short_item)
+
+            engine._clock = lambda: t_next
+            messages = [
+                _msg("user", "Long earlier discussion about issue #41 and release options. " * 12, ts=t0),
+                _msg("assistant", "Recorded the decision and ready to move on. " * 8, ts=t0 + 20),
+                _msg("user", "New topic after break.", ts=t_next, persisted=False),
+            ]
+            self.assertTrue(engine.should_compress_preflight(messages))
+            out = engine.compress(messages)
+            handoff: str = out[0]["content"]
+
+            self.assertLessEqual(len(handoff), cfg.max_handoff_chars)
+            self.assertIn("... [shortened]", handoff)
+            self.assertNotIn("before merging.", handoff)
+            self.assertIn(f"[#2] {short_item}", handoff)
+            self.assertIn("open_items list", handoff)
+            self.assertIn("Some open items above were shortened", handoff)
+            self.assertIn("session_search", handoff)
+
+            # Verify the shortened item display text obeys max_item_chars.
+            item_1_line: str = next(
+                line for line in handoff.splitlines() if line.startswith("- [#1] ")
+            )
+            item_1_display: str = item_1_line[len("- [#1] ") :]
+            self.assertLessEqual(len(item_1_display), 80)
+            self.assertTrue(item_1_display.endswith("... [shortened]"))
+
+            # Resolve the long item: remaining short item produces no shortened marker or note.
+            engine.handle_tool_call("open_items", {"action": "resolve", "id": "1"})
+            out_short_only = engine.compress(messages)
+            handoff_short: str = out_short_only[0]["content"]
+            self.assertIn(f"[#2] {short_item}", handoff_short)
+            self.assertNotIn("... [shortened]", handoff_short)
+            self.assertNotIn("Some open items above were shortened", handoff_short)
+
+    def test_handoff_whole_limit_reserves_shortened_note_for_items_and_fallback(self) -> None:
+        """Verify max_handoff_chars always preserves the intact shortened note for items and fallback."""
+        t0: float = 1_700_000_000.0
+        t_next: float = t0 + 4 * 3600
+
+        with tempfile.TemporaryDirectory(prefix="hermes-fresh-ctx-hlimit-") as tmp_dir:
+            storage = Path(tmp_dir)
+            cfg = FreshContextConfig(
+                gap_minutes=180,
+                max_handoff_chars=320,
+                open_items_max_item_chars=200,
+            )
+            engine, _, _ = _make_engine(config=cfg, storage_dir=storage, clock=lambda: t0)
+            engine.on_session_start("sid-hlim", conversation_id="conv-hlim")
+
+            for idx in range(5):
+                res = json.loads(
+                    engine.handle_tool_call(
+                        "open_items",
+                        {
+                            "action": "add",
+                            "text": f"Open item number {idx + 1} with enough detail to exceed handoff budget cleanly",
+                        },
+                    )
+                )
+                self.assertTrue(res["ok"])
+
+            engine._clock = lambda: t_next
+            messages = [
+                _msg("user", "Long earlier planning session covering five open items. " * 14, ts=t0),
+                _msg("assistant", "All five open items were recorded cleanly. " * 10, ts=t0 + 20),
+                _msg("user", "Fresh morning question.", ts=t_next, persisted=False),
+            ]
+            out = engine.compress(messages)
+            handoff: str = out[0]["content"]
+
+            self.assertLessEqual(len(handoff), 320)
+            self.assertIn("Note: Handoff was shortened.", handoff)
+            self.assertIn("open_items list", handoff)
+            self.assertIn("session_search", handoff)
+            self.assertIn("before acting on a shortened line.", handoff)
+            self.assertTrue(handoff.endswith("before acting on a shortened line."))
+
+        # Pattern-based fallback lines only (no open_items stored) hitting max_handoff_chars.
+        fallback_items = _PLUGIN.HandoffItems(
+            open_drafts=[
+                "/tmp/very-long-release-notes-draft-section-one.md",
+                "/tmp/very-long-release-notes-draft-section-two.md",
+            ],
+            pending_decisions=[
+                "Confirm final API schema migration window with backend and mobile owners",
+                "Approve customer communication schedule and rollout announcement copy",
+            ],
+            running_jobs=["proc_1 (python scripts/long_running_backfill.py --all-shards)"],
+        )
+        rendered_fallback: str = _PLUGIN.build_handoff_text(fallback_items, max_chars=260)
+        self.assertLessEqual(len(rendered_fallback), 260)
+        self.assertIn("Note: Handoff was shortened.", rendered_fallback)
+        self.assertIn("open_items list", rendered_fallback)
+        self.assertIn("session_search", rendered_fallback)
+        self.assertTrue(rendered_fallback.endswith("before acting on a shortened line."))
+
+        # Tight config minimum (200 chars): note itself is still never cut.
+        tight_cfg = FreshContextConfig.from_mapping({"max_handoff_chars": 120})
+        self.assertEqual(tight_cfg.max_handoff_chars, 200)
+        rendered_tight: str = _PLUGIN.build_handoff_text(
+            fallback_items, max_chars=tight_cfg.max_handoff_chars
+        )
+        self.assertLessEqual(len(rendered_tight), 200)
+        self.assertTrue(rendered_tight.startswith("[FRESH CONTEXT HANDOFF]"))
+        self.assertIn("Note: Handoff was shortened.", rendered_tight)
+        self.assertTrue(rendered_tight.endswith("before acting on a shortened line."))
+
+        # Feature off (open_items_enabled=False): shortened fallback note omits disabled open_items tool.
+        rendered_off: str = _PLUGIN.build_handoff_text(
+            fallback_items, max_chars=220, open_items_enabled=False
+        )
+        self.assertLessEqual(len(rendered_off), 220)
+        self.assertIn("Note: Handoff was shortened.", rendered_off)
+        self.assertIn("session_search", rendered_off)
+        self.assertNotIn("open_items", rendered_off)
+        self.assertTrue(rendered_off.endswith("before acting on a shortened line."))
+
+    def test_open_items_hard_storage_limit(self) -> None:
+        """Verify only the hard storage limit (default 4000) truncates on add and reports truncated=True."""
+        t0: float = 1_700_000_000.0
+        t_box: list[float] = [t0]
+
+        with tempfile.TemporaryDirectory(prefix="hermes-fresh-ctx-hardcap-") as tmp_dir:
+            storage = Path(tmp_dir)
+            engine, _, _ = _make_engine(storage_dir=storage, clock=lambda: t_box[0])
+            engine.on_session_start("sid-hard", conversation_id="conv-hard")
+
+            under_hard_cap: str = "A" * 3500
+            res_under = json.loads(
+                engine.handle_tool_call("open_items", {"action": "add", "text": under_hard_cap})
+            )
+            self.assertTrue(res_under["ok"])
+            self.assertFalse(res_under["truncated"])
+            self.assertEqual(len(res_under["item"]["text"]), 3500)
+
+            over_hard_cap: str = "B" * 4500
+            res_over = json.loads(
+                engine.handle_tool_call("open_items", {"action": "add", "text": over_hard_cap})
+            )
+            self.assertTrue(res_over["ok"])
+            self.assertTrue(res_over["truncated"])
+            self.assertEqual(len(res_over["item"]["text"]), 4000)
+            self.assertTrue(res_over["item"]["text"].endswith("..."))
+
+            # Re-adding the same oversized text renews item 2 instead of duplicating it.
+            t_box[0] = t0 + 300.0
+            res_renew = json.loads(
+                engine.handle_tool_call("open_items", {"action": "add", "text": over_hard_cap})
+            )
+            self.assertTrue(res_renew["ok"])
+            self.assertTrue(res_renew["renewed"])
+            self.assertTrue(res_renew["truncated"])
+            self.assertEqual(res_renew["item"]["id"], "2")
+            self.assertEqual(res_renew["count"], 2)
+
+            listed = json.loads(engine.handle_tool_call("open_items", {"action": "list"}))
+            self.assertEqual(len(listed["items"][0]["text"]), 3500)
+            self.assertEqual(len(listed["items"][1]["text"]), 4000)
+
+    def test_open_items_loads_v020_store_file_unchanged(self) -> None:
+        """Verify existing 0.2.0 store files (including pre-truncated items) load unchanged."""
+        t0: float = 1_700_000_000.0
+        t_next: float = t0 + 4 * 3600
+
+        with tempfile.TemporaryDirectory(prefix="hermes-fresh-ctx-v020-") as tmp_dir:
+            storage = Path(tmp_dir)
+            store = _PLUGIN.OpenItemsStore(storage_dir=storage)
+            conv_key: str = "agent:main:local:dm:legacy-conv"
+            legacy_cut_text: str = (
+                "Decided to draft the follow-up comment on #41 covering all migration edge cases "
+                "and backward compatibility guarantees before posting it to the thread (option"
+            )
+            legacy_cut_text = legacy_cut_text[:197].rstrip() + "..."
+            self.assertLessEqual(len(legacy_cut_text), 200)
+
+            v020_payload: dict[str, Any] = {
+                "version": 1,
+                "conversation_key": conv_key,
+                "next_seq": 3,
+                "items": [
+                    {
+                        "id": "1",
+                        "text": legacy_cut_text,
+                        "created_at": t0,
+                        "updated_at": t0,
+                    },
+                    {
+                        "id": "2",
+                        "text": "Short legacy item",
+                        "created_at": t0 + 10.0,
+                        "updated_at": t0 + 10.0,
+                    },
+                ],
+            }
+            conv_path = store._conversation_path(conv_key)
+            conv_path.parent.mkdir(parents=True, exist_ok=True)
+            conv_path.write_text(json.dumps(v020_payload, indent=2) + "\n", encoding="utf-8")
+
+            engine, _, _ = _make_engine(open_items_store=store, clock=lambda: t_next)
+            engine.on_session_start("sid-legacy", conversation_id=conv_key)
+
+            listed = json.loads(engine.handle_tool_call("open_items", {"action": "list"}))
+            self.assertTrue(listed["ok"])
+            self.assertEqual(listed["count"], 2)
+            self.assertEqual(listed["items"][0]["id"], "1")
+            self.assertEqual(listed["items"][0]["text"], legacy_cut_text)
+            self.assertEqual(listed["items"][1]["id"], "2")
+            self.assertEqual(listed["items"][1]["text"], "Short legacy item")
+
+            # Adding a new >200-char item preserves next_seq and stores full text without altering legacy items.
+            new_long_text: str = "New 0.2.1 open item text " + ("detail " * 40)
+            added_3 = json.loads(
+                engine.handle_tool_call("open_items", {"action": "add", "text": new_long_text})
+            )
+            self.assertTrue(added_3["ok"])
+            self.assertFalse(added_3["truncated"])
+            self.assertEqual(added_3["item"]["id"], "3")
+            self.assertEqual(added_3["item"]["text"], new_long_text.strip())
+
+            listed_after = json.loads(engine.handle_tool_call("open_items", {"action": "list"}))
+            self.assertEqual([it["id"] for it in listed_after["items"]], ["1", "2", "3"])
+            self.assertEqual(listed_after["items"][0]["text"], legacy_cut_text)
+            self.assertEqual(listed_after["items"][2]["text"], new_long_text.strip())
 
 
 if __name__ == "__main__":

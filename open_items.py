@@ -14,18 +14,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
 
-from .config import DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS
+from .config import (
+    DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS,
+    DEFAULT_OPEN_ITEMS_MAX_STORED_CHARS,
+)
 
 logger = logging.getLogger(__name__)
 
 OPEN_ITEMS_TOOL_NAME: str = "open_items"
 DEFAULT_PLUGIN_STORAGE_NAME: str = "fresh-context"
+HANDOFF_ITEM_SHORTENED_MARKER: str = "... [shortened]"
 
 
 def build_open_items_tool_schema(
     max_item_chars: int = DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS,
+    max_stored_chars: int = DEFAULT_OPEN_ITEMS_MAX_STORED_CHARS,
 ) -> dict[str, Any]:
-    """Build the open_items tool schema, static for a given max_item_chars config."""
+    """Build the open_items tool schema, static for given display and storage limits."""
     return {
         "name": OPEN_ITEMS_TOOL_NAME,
         "description": (
@@ -35,9 +40,10 @@ def build_open_items_tool_schema(
             "(2) a draft is waiting for the user's approval, or "
             "(3) something was promised for later. "
             "Do NOT record lasting facts or user preferences here — those belong in memory. "
-            f"Keep each item to at most {max_item_chars} characters; longer text is truncated. "
+            f"The full text is kept (up to {max_stored_chars} characters); "
+            f"the handoff may show a shortened form for items over {max_item_chars} characters. "
             "Call action='resolve' with the item id as soon as an item is done, approved, or no longer relevant. "
-            "Call action='list' to inspect currently open items. "
+            "Call action='list' to inspect currently open items with their full text. "
             "Re-adding an existing item refreshes its expiry."
         ),
         "parameters": {
@@ -51,7 +57,8 @@ def build_open_items_tool_schema(
                 "text": {
                     "type": "string",
                     "description": (
-                        f"Short summary of the open item, at most {max_item_chars} characters "
+                        f"Summary of the open item; full text is stored up to {max_stored_chars} characters "
+                        f"and may be shortened past {max_item_chars} characters in the handoff "
                         "(required for action='add'; "
                         "optional exact-match fallback for action='resolve' when id is omitted)."
                     ),
@@ -90,9 +97,25 @@ class OpenItem:
         }
 
 
-def format_open_item_for_handoff(item: OpenItem) -> str:
-    """Format one open item for the fresh-context handoff message."""
-    return f"[#{item.id}] {item.text}"
+def format_open_item_for_handoff(
+    item: OpenItem,
+    *,
+    max_chars: Optional[int] = None,
+) -> tuple[str, bool]:
+    """Format one open item for the handoff, shortening display text past max_chars."""
+    text: str = item.text
+    if max_chars is None or len(text) <= max_chars:
+        return (f"[#{item.id}] {text}", False)
+    if max_chars <= 0:
+        return (f"[#{item.id}]", True)
+    marker_len: int = len(HANDOFF_ITEM_SHORTENED_MARKER)
+    if max_chars > marker_len:
+        shortened: str = text[: max_chars - marker_len].rstrip() + HANDOFF_ITEM_SHORTENED_MARKER
+    elif max_chars > 3:
+        shortened = text[: max_chars - 3].rstrip() + "..."
+    else:
+        shortened = text[:max_chars]
+    return (f"[#{item.id}] {shortened}", True)
 
 
 def _normalize_text(text: str) -> str:
@@ -324,14 +347,14 @@ class OpenItemsStore:
         *,
         now: float,
         max_items: int,
-        max_item_chars: int,
+        max_stored_chars: int = DEFAULT_OPEN_ITEMS_MAX_STORED_CHARS,
         max_age_days: float,
     ) -> dict[str, Any]:
         """Add or renew an open item for a conversation, enforcing caps and pruning expired items."""
         if not conversation_key:
             return {"ok": False, "action": "add", "error": "No active conversation id."}
-        truncated_text, was_truncated = _truncate_text(text, max_item_chars)
-        if not truncated_text:
+        stored_text, was_truncated = _truncate_text(text, max_stored_chars)
+        if not stored_text:
             return {"ok": False, "action": "add", "error": "Item text must not be empty."}
 
         path: Path = self._conversation_path(conversation_key)
@@ -341,12 +364,12 @@ class OpenItemsStore:
                 item for item in raw_items if not _is_expired(item, now, max_age_days)
             ]
 
-            target_lower: str = truncated_text.lower()
+            target_lower: str = stored_text.lower()
             for idx, existing in enumerate(active):
                 if existing.text.lower() == target_lower:
                     renewed: OpenItem = OpenItem(
                         id=existing.id,
-                        text=truncated_text,
+                        text=stored_text,
                         created_at=existing.created_at,
                         updated_at=float(now),
                     )
@@ -377,7 +400,7 @@ class OpenItemsStore:
 
             created: OpenItem = OpenItem(
                 id=str(next_seq),
-                text=truncated_text,
+                text=stored_text,
                 created_at=float(now),
                 updated_at=float(now),
             )

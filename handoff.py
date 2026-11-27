@@ -12,6 +12,17 @@ from .detector import FRESH_CONTEXT_HANDOFF_PREFIX, PendingState, extract_messag
 SEARCH_HISTORY_POINTER: str = (
     "Earlier history from this chat is archived; use session_search if needed."
 )
+OPEN_ITEMS_SHORTENED_NOTE: str = (
+    "Note: Some open items above were shortened; call open_items list for the full text."
+)
+HANDOFF_SHORTENED_NOTE: str = (
+    "Note: Handoff was shortened. You must read full open items with open_items list and check "
+    "archived chat with session_search before acting on a shortened line."
+)
+HANDOFF_SHORTENED_NOTE_NO_OPEN_ITEMS: str = (
+    "Note: Handoff was shortened. You must check archived chat with session_search before acting "
+    "on a shortened line."
+)
 
 _DRAFT_PATH_RE: re.Pattern[str] = re.compile(
     r"(?:~|/[\w.\-]+)(?:/[\w.\-]+)*draft[\w.\-]*(?:/[\w.\-]+)*(?:\.[A-Za-z0-9]{1,10})?",
@@ -31,6 +42,7 @@ class HandoffItems:
     open_drafts: list[str] = field(default_factory=list)
     pending_decisions: list[str] = field(default_factory=list)
     running_jobs: list[str] = field(default_factory=list)
+    open_items_shortened: bool = False
 
     def is_empty(self) -> bool:
         return (
@@ -97,6 +109,7 @@ def collect_handoff_items(
     pending: PendingState,
     *,
     open_items: Optional[Sequence[str]] = None,
+    open_items_shortened: bool = False,
 ) -> HandoffItems:
     """Combine recorded open items with pattern-detected drafts, decisions, and running jobs."""
     items: HandoffItems = HandoffItems()
@@ -106,6 +119,7 @@ def collect_handoff_items(
             cleaned: str = " ".join(str(entry).split()).strip()
             if cleaned and cleaned not in items.open_items:
                 items.open_items.append(cleaned)
+    items.open_items_shortened = bool(open_items_shortened and items.open_items)
 
     for draft in pending.open_drafts:
         _append_unique(items.open_drafts, draft)
@@ -156,6 +170,7 @@ def build_handoff_text(
     *,
     max_chars: int = 1200,
     always_include_search_pointer: bool = False,
+    open_items_enabled: bool = True,
 ) -> str:
     """Format a short handoff note, or '' when nothing is open."""
     if items.is_empty():
@@ -164,29 +179,48 @@ def build_handoff_text(
             return text[:max_chars]
         return ""
 
-    lines: list[str] = [FRESH_CONTEXT_HANDOFF_PREFIX]
+    body_lines: list[str] = [FRESH_CONTEXT_HANDOFF_PREFIX]
     if items.open_items:
-        lines.append("Open items:")
+        body_lines.append("Open items:")
         for entry in items.open_items:
-            lines.append(f"- {entry}")
+            body_lines.append(f"- {entry}")
     if items.open_drafts:
-        lines.append("Open drafts: " + "; ".join(items.open_drafts))
+        body_lines.append("Open drafts: " + "; ".join(items.open_drafts))
     if items.pending_decisions:
-        lines.append("Pending decisions: " + "; ".join(items.pending_decisions))
+        body_lines.append("Pending decisions: " + "; ".join(items.pending_decisions))
     if items.running_jobs:
-        lines.append("Running jobs: " + "; ".join(items.running_jobs))
-    lines.append(SEARCH_HISTORY_POINTER)
+        body_lines.append("Running jobs: " + "; ".join(items.running_jobs))
 
-    rendered: str = "\n".join(lines)
+    full_lines: list[str] = list(body_lines)
+    if items.open_items_shortened:
+        full_lines.append(OPEN_ITEMS_SHORTENED_NOTE)
+    full_lines.append(SEARCH_HISTORY_POINTER)
+
+    rendered: str = "\n".join(full_lines)
     if len(rendered) <= max_chars:
         return rendered
 
-    # Trim body lines while preserving header and search pointer.
-    footer: str = "\n" + SEARCH_HISTORY_POINTER
-    budget: int = max(0, max_chars - len(footer) - 3)
-    if budget <= len(FRESH_CONTEXT_HANDOFF_PREFIX):
-        return rendered[:max_chars]
-    return rendered[:budget].rstrip() + "..." + footer
+    # Reserve room for the whole-handoff shortened note so the note itself is not cut.
+    shortened_note: str = HANDOFF_SHORTENED_NOTE
+    if not open_items_enabled:
+        shortened_note = HANDOFF_SHORTENED_NOTE_NO_OPEN_ITEMS
+    if max_chars <= len(shortened_note):
+        return shortened_note[:max_chars]
+
+    body_text: str = "\n".join(body_lines)
+    footer: str = "\n" + shortened_note
+    if len(body_text) + len(footer) <= max_chars:
+        return body_text + footer
+
+    body_budget: int = max_chars - len(footer) - 3
+    if body_budget >= len(FRESH_CONTEXT_HANDOFF_PREFIX):
+        trimmed: str = body_text[:body_budget].rstrip()
+        if trimmed.endswith("..."):
+            return trimmed + footer
+        return trimmed + "..." + footer
+    if max_chars >= len(FRESH_CONTEXT_HANDOFF_PREFIX) + len(footer):
+        return FRESH_CONTEXT_HANDOFF_PREFIX + footer
+    return shortened_note
 
 
 def make_handoff_message(handoff_text: str) -> Optional[dict[str, Any]]:

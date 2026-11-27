@@ -264,23 +264,33 @@ class FreshContextEngine(ContextEngine):
             return self._session_key
         return self._session_id
 
-    def _read_open_items_for_handoff(self) -> list[str]:
-        """Read non-expired open items for the current conversation; fails open to []."""
+    def _read_open_items_for_handoff(self) -> tuple[list[str], bool]:
+        """Read non-expired open items for the current conversation; fails open to ([], False)."""
         if not self.config.open_items_enabled:
-            return []
+            return ([], False)
         conv_key: str = self._conversation_key()
         if not conv_key:
-            return []
+            return ([], False)
         try:
             stored: list[OpenItem] = self._open_items_store.list_items(
                 conv_key,
                 now=self._clock(),
                 max_age_days=self.config.open_items_max_age_days,
             )
-            return [format_open_item_for_handoff(item) for item in stored]
+            formatted: list[str] = []
+            any_shortened: bool = False
+            for item in stored:
+                line, was_shortened = format_open_item_for_handoff(
+                    item,
+                    max_chars=self.config.open_items_max_item_chars,
+                )
+                formatted.append(line)
+                if was_shortened:
+                    any_shortened = True
+            return (formatted, any_shortened)
         except Exception as exc:
             logger.warning("fresh-context open_items read failed; failing open: %s", exc)
-            return []
+            return ([], False)
 
     def _build_fresh_messages(
         self,
@@ -301,16 +311,18 @@ class FreshContextEngine(ContextEngine):
         else:
             non_system_prior = prior
 
-        recorded_open_items: list[str] = self._read_open_items_for_handoff()
+        recorded_open_items, open_items_shortened = self._read_open_items_for_handoff()
         items: HandoffItems = collect_handoff_items(
             non_system_prior,
             decision.pending,
             open_items=recorded_open_items,
+            open_items_shortened=open_items_shortened,
         )
         handoff_text: str = build_handoff_text(
             items,
             max_chars=self.config.max_handoff_chars,
             always_include_search_pointer=self.config.always_include_search_pointer,
+            open_items_enabled=self.config.open_items_enabled,
         )
         handoff_msg: Optional[dict[str, Any]] = make_handoff_message(handoff_text)
         if handoff_msg is not None:
@@ -588,7 +600,12 @@ class FreshContextEngine(ContextEngine):
         try:
             if not self.config.open_items_enabled:
                 return []
-            return [build_open_items_tool_schema(self.config.open_items_max_item_chars)]
+            return [
+                build_open_items_tool_schema(
+                    self.config.open_items_max_item_chars,
+                    self.config.open_items_max_stored_chars,
+                )
+            ]
         except Exception as exc:
             logger.warning("fresh-context get_tool_schemas failed; failing open: %s", exc)
             return []
@@ -641,7 +658,7 @@ class FreshContextEngine(ContextEngine):
                     raw_text,
                     now=now_ts,
                     max_items=self.config.open_items_max_items,
-                    max_item_chars=self.config.open_items_max_item_chars,
+                    max_stored_chars=self.config.open_items_max_stored_chars,
                     max_age_days=self.config.open_items_max_age_days,
                 )
                 return json.dumps(payload, ensure_ascii=False)

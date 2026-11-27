@@ -5,11 +5,11 @@ A Hermes Agent context engine plugin that keeps one permanent conversation (such
 ## What it does
 
 - Wraps Hermes's built-in `ContextCompressor` so normal size-based compaction and manual `/compress` keep working.
-- Exposes an `open_items` tool (`add`, `resolve`, `list`) so the agent can record short-lived decisions, drafts waiting for approval, and promises for later as the conversation goes, and resolve them when done. Open items are stored per conversation, capped in count and length, and expire after 14 days by default unless renewed.
+- Exposes an `open_items` tool (`add`, `resolve`, `list`) so the agent can record short-lived decisions, drafts waiting for approval, and promises for later as the conversation goes, and resolve them when done. Open items are stored per conversation with their full text (up to a hard storage cap), capped in count, and expire after 14 days by default unless renewed.
 - Before answering a new human message, checks how old the previous **human** message is.
 - Ignores non-human messages (cron reports, background process notifications, internal notifications, bot-to-bot DMs, synthetic scaffolding) when measuring the gap.
 - Checks for pending state before resetting: unanswered tool calls, running background processes, active delegated subagents, pending approvals or clarify prompts, or an unanswered assistant question/draft.
-- When the gap (or optional quiet-hours/overnight boundary) is reached and nothing is pending, replaces the active working context with a short deterministic handoff via Hermes's standard in-place compaction commit. Unresolved open items are listed first, with pattern-based detection kept as a fallback and for running jobs (or empty when nothing is open). Older turns stay in the same session, stay visible in history, and become searchable via `session_search`.
+- When the gap (or optional quiet-hours/overnight boundary) is reached and nothing is pending, replaces the active working context with a short deterministic handoff via Hermes's standard in-place compaction commit. Unresolved open items are listed first, with pattern-based detection kept as a fallback and for running jobs (or empty when nothing is open). Items longer than `max_item_chars` are shortened for display with `... [shortened]` and a note pointing to `open_items` `list`; when the whole handoff hits `max_handoff_chars`, a reserved note tells the model to check `open_items` `list` and `session_search` before acting on a shortened line. Older turns stay in the same session, stay visible in history, and become searchable via `session_search`.
 - Fails open: any error in fresh-context logic or open-items storage leaves the conversation untouched.
 
 ## Install
@@ -42,10 +42,15 @@ fresh_context:
     enabled: true
     max_items: 20
     max_item_chars: 200
+    max_stored_chars: 4000
     max_age_days: 14
 ```
 
-Flat keys (`open_items_enabled`, `open_items_max_items`, `open_items_max_item_chars`, `open_items_max_age_days`) and `open_items: false` are also accepted. Set `open_items_max_age_days: 0` (or `open_items.max_age_days: 0`) to disable expiry. Items longer than `max_item_chars` are truncated, and the tool result includes `"truncated": true`.
+Flat keys (`open_items_enabled`, `open_items_max_items`, `open_items_max_item_chars`, `open_items_max_stored_chars`, `open_items_max_age_days`) and `open_items: false` are also accepted. Set `open_items_max_age_days: 0` (or `open_items.max_age_days: 0`) to disable expiry.
+
+- `max_item_chars` (default `200`) is the display limit per item in the handoff. Items longer than this are kept in full in storage, shown in the handoff with `... [shortened]`, and accompanied by a note telling the model to call `open_items` `list` for the full text.
+- `max_stored_chars` (default `4000`) is the hard storage limit per item. Only text longer than `max_stored_chars` is truncated on `add` (reporting `"truncated": true`). `list` returns the full stored text.
+- When the whole handoff exceeds `max_handoff_chars` (minimum `200`), space is reserved inside the limit for a note telling the model that the handoff was shortened and that it must read full open items via `open_items` `list` and check archived history via `session_search` before acting on a shortened line.
 
 Set `context.engine: "compressor"` to disable the plugin and return to the built-in compressor.
 
@@ -60,6 +65,8 @@ hermes tools enable context_engine
 ```
 
 Desktop, TUI, and CLI chats all use the default `cli` platform toolsets (pass `--platform <name>` for a messaging platform, or `-p <profile>` for a named profile). On the next turn, the chat rebuilds its tool list once, which costs one prompt-cache rebuild. You can also start a new chat instead.
+
+Upgrading from 0.2.0 to 0.2.1 (or changing `max_item_chars` or `max_stored_chars`) changes the `open_items` tool description, which causes one prompt-cache rebuild on the next turn after restart; the tool schema stays static after that.
 
 ## What it touches
 
@@ -76,6 +83,14 @@ python3 -m unittest discover -s tests
 ```
 
 ## Changes
+
+### 0.2.1
+
+- Stored full open-item text on `add` up to `open_items.max_stored_chars` (default `4000`, flat key `open_items_max_stored_chars`); only that hard limit truncates on `add` and reports `"truncated": true`. `list` returns the full stored text.
+- Changed `open_items.max_item_chars` (default `200`) to a handoff display limit only. Shortened items in the handoff end with `... [shortened]` and include a note pointing the model to `open_items` `list`.
+- Reserved room inside `max_handoff_chars` when any handoff lines (open items or fallback lines) are cut, adding a note directing the model to read full open items via `open_items` `list` and check archived history via `session_search` before acting on a shortened line.
+- Updated the `open_items` tool description to match while keeping the tool name, actions, and schema shape stable (causes one prompt-cache rebuild after upgrading).
+- Existing 0.2.0 store files load unchanged. Items already stored truncated by 0.2.0 cannot be restored and are left as-is without a flag (0.2.0 did not store a truncation marker on disk).
 
 ### 0.2.0
 

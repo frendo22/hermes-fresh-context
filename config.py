@@ -17,6 +17,7 @@ DEFAULT_STALE_PROCESS_MAX_AGE_HOURS: float = 24.0
 DEFAULT_OPEN_ITEMS_ENABLED: bool = True
 DEFAULT_OPEN_ITEMS_MAX_ITEMS: int = 20
 DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS: int = 200
+DEFAULT_OPEN_ITEMS_MAX_STORED_CHARS: int = 4000
 DEFAULT_OPEN_ITEMS_MAX_AGE_DAYS: float = 14.0
 
 
@@ -106,6 +107,7 @@ class FreshContextConfig:
     open_items_enabled: bool = DEFAULT_OPEN_ITEMS_ENABLED
     open_items_max_items: int = DEFAULT_OPEN_ITEMS_MAX_ITEMS
     open_items_max_item_chars: int = DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS
+    open_items_max_stored_chars: int = DEFAULT_OPEN_ITEMS_MAX_STORED_CHARS
     open_items_max_age_days: float = DEFAULT_OPEN_ITEMS_MAX_AGE_DAYS
 
     @classmethod
@@ -139,6 +141,11 @@ class FreshContextConfig:
             open_items_max_item_chars: int = _coerce_int(
                 raw.get("open_items_max_item_chars"), DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS, minimum=20
             )
+            open_items_max_stored_chars: int = _coerce_int(
+                raw.get("open_items_max_stored_chars"),
+                DEFAULT_OPEN_ITEMS_MAX_STORED_CHARS,
+                minimum=20,
+            )
             open_items_max_age_days: float = _coerce_float(
                 raw.get("open_items_max_age_days"), DEFAULT_OPEN_ITEMS_MAX_AGE_DAYS, minimum=0.0
             )
@@ -152,6 +159,11 @@ class FreshContextConfig:
             open_items_max_item_chars = _coerce_int(
                 open_items_raw.get("max_item_chars"), DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS, minimum=20
             )
+            open_items_max_stored_chars = _coerce_int(
+                open_items_raw.get("max_stored_chars"),
+                DEFAULT_OPEN_ITEMS_MAX_STORED_CHARS,
+                minimum=20,
+            )
             open_items_max_age_days = _coerce_float(
                 open_items_raw.get("max_age_days"), DEFAULT_OPEN_ITEMS_MAX_AGE_DAYS, minimum=0.0
             )
@@ -164,6 +176,11 @@ class FreshContextConfig:
             )
             open_items_max_item_chars = _coerce_int(
                 raw.get("open_items_max_item_chars"), DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS, minimum=20
+            )
+            open_items_max_stored_chars = _coerce_int(
+                raw.get("open_items_max_stored_chars"),
+                DEFAULT_OPEN_ITEMS_MAX_STORED_CHARS,
+                minimum=20,
             )
             open_items_max_age_days = _coerce_float(
                 raw.get("open_items_max_age_days"), DEFAULT_OPEN_ITEMS_MAX_AGE_DAYS, minimum=0.0
@@ -182,7 +199,7 @@ class FreshContextConfig:
             max_handoff_chars=_coerce_int(
                 raw.get("max_handoff_chars"),
                 DEFAULT_MAX_HANDOFF_CHARS,
-                minimum=120,
+                minimum=200,
             ),
             min_messages_to_reset=_coerce_int(
                 raw.get("min_messages_to_reset"),
@@ -202,6 +219,7 @@ class FreshContextConfig:
             open_items_enabled=open_items_enabled,
             open_items_max_items=open_items_max_items,
             open_items_max_item_chars=open_items_max_item_chars,
+            open_items_max_stored_chars=open_items_max_stored_chars,
             open_items_max_age_days=open_items_max_age_days,
         )
 
