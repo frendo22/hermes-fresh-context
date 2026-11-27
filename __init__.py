@@ -16,12 +16,22 @@ from .detector import (
 )
 from .engine import FreshContextEngine
 from .handoff import HandoffItems, build_handoff_text, collect_handoff_items
+from .open_items import (
+    OPEN_ITEMS_TOOL_NAME,
+    OPEN_ITEMS_TOOL_SCHEMA,
+    OpenItem,
+    OpenItemsStore,
+)
 
 __all__ = [
     "FreshContextConfig",
     "FreshContextEngine",
     "HandoffItems",
     "HermesRuntimeStateProbe",
+    "OPEN_ITEMS_TOOL_NAME",
+    "OPEN_ITEMS_TOOL_SCHEMA",
+    "OpenItem",
+    "OpenItemsStore",
     "PendingState",
     "ResetDecision",
     "RuntimeStateProbe",

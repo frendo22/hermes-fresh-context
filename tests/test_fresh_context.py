@@ -225,6 +225,9 @@ def _make_engine(
     config: Optional[Any] = None,
     probe: Optional[FakeRuntimeProbe] = None,
     topic_judge: Optional[FakeTopicJudge] = None,
+    storage_dir: Optional[Path] = None,
+    open_items_store: Optional[Any] = None,
+    clock: Optional[Any] = None,
     now: float = 1_700_000_000.0,
 ) -> tuple[Any, FakeCompressor, FakeRuntimeProbe]:
     cfg = config
@@ -234,12 +237,17 @@ def _make_engine(
     rt_probe = probe
     if rt_probe is None:
         rt_probe = FakeRuntimeProbe()
+    clock_fn = clock
+    if clock_fn is None:
+        clock_fn = lambda: now
     engine = FreshContextEngine(
         config=cfg,
         compressor=comp,
         runtime_probe=rt_probe,
         topic_judge=topic_judge,
-        clock=lambda: now,
+        open_items_store=open_items_store,
+        storage_dir=storage_dir,
+        clock=clock_fn,
     )
     return engine, comp, rt_probe
 
@@ -882,6 +890,505 @@ class TestFreshContextEngine(unittest.TestCase):
             self.assertEqual(calls[-1], ("local-cli-only", "local-cli-only"))
         finally:
             pr_mod.process_registry.list_sessions = orig_list  # type: ignore[method-assign]
+
+    def test_open_items_add_list_resolve_and_conversation_isolation(self) -> None:
+        """Verify open_items tool schema, add/list/resolve, renewal, and per-conversation isolation."""
+        t_box: list[float] = [1_700_000_000.0]
+
+        with tempfile.TemporaryDirectory(prefix="hermes-fresh-ctx-oi-") as tmp_dir:
+            storage = Path(tmp_dir)
+            engine, _, _ = _make_engine(storage_dir=storage, clock=lambda: t_box[0])
+            engine.on_session_start("sid-1", conversation_id="agent:main:local:dm:conv-1")
+
+            schemas_a = engine.get_tool_schemas()
+            schemas_b = engine.get_tool_schemas()
+            self.assertEqual(len(schemas_a), 1)
+            self.assertEqual(schemas_a, schemas_b)
+            self.assertEqual(schemas_a[0]["name"], "open_items")
+            desc = schemas_a[0]["description"].lower()
+            self.assertIn("decision", desc)
+            self.assertIn("draft", desc)
+            self.assertIn("promised", desc)
+            self.assertIn("memory", desc)
+            self.assertIn("resolve", desc)
+
+            listed_empty = json.loads(engine.handle_tool_call("open_items", {"action": "list"}))
+            self.assertTrue(listed_empty["ok"])
+            self.assertEqual(listed_empty["items"], [])
+            self.assertEqual(listed_empty["count"], 0)
+
+            added_1 = json.loads(
+                engine.handle_tool_call(
+                    "open_items",
+                    {"action": "add", "text": "  Decided   to ship v0.2 on Friday  "},
+                )
+            )
+            self.assertTrue(added_1["ok"])
+            self.assertFalse(added_1["renewed"])
+            self.assertFalse(added_1["truncated"])
+            self.assertEqual(added_1["item"]["id"], "1")
+            self.assertEqual(added_1["item"]["text"], "Decided to ship v0.2 on Friday")
+
+            added_2 = json.loads(
+                engine.handle_tool_call(
+                    "open_items",
+                    {"action": "add", "text": "Draft reply to vendor waiting for approval"},
+                )
+            )
+            self.assertTrue(added_2["ok"])
+            self.assertEqual(added_2["item"]["id"], "2")
+            self.assertEqual(added_2["count"], 2)
+
+            # Re-adding identical text (case/whitespace-insensitive) renews instead of duplicating.
+            t_box[0] += 3600.0
+            renewed = json.loads(
+                engine.handle_tool_call(
+                    "open_items",
+                    {"action": "add", "text": "decided to ship v0.2 on friday"},
+                )
+            )
+            self.assertTrue(renewed["ok"])
+            self.assertTrue(renewed["renewed"])
+            self.assertEqual(renewed["item"]["id"], "1")
+            self.assertEqual(renewed["count"], 2)
+            self.assertGreater(renewed["item"]["updated_at"], renewed["item"]["created_at"])
+
+            # A cloned agent on another conversation sees an isolated list.
+            other_engine = engine.clone_for_agent()
+            other_engine.on_session_start("sid-2", conversation_id="agent:main:local:dm:conv-2")
+            other_list = json.loads(other_engine.handle_tool_call("open_items", {"action": "list"}))
+            self.assertTrue(other_list["ok"])
+            self.assertEqual(other_list["items"], [])
+
+            # Resolve by '[#1]' handoff token and by exact text fallback.
+            res_1 = json.loads(
+                engine.handle_tool_call("open_items", {"action": "resolve", "id": "[#1]"})
+            )
+            self.assertTrue(res_1["ok"])
+            self.assertEqual(res_1["resolved"]["id"], "1")
+            self.assertEqual(res_1["remaining"], 1)
+
+            # Reusing the same engine across on_session_reset() to a new CLI session clears stale conversation_id.
+            engine.on_session_reset()
+            engine.on_session_start("sid-cli-fresh")
+            cli_list = json.loads(engine.handle_tool_call("open_items", {"action": "list"}))
+            self.assertTrue(cli_list["ok"])
+            self.assertEqual(cli_list["items"], [])
+
+            # Re-bind back to conv-1 and finish resolving item 2 by exact text fallback.
+            engine.on_session_start("sid-1", conversation_id="agent:main:local:dm:conv-1")
+            res_2 = json.loads(
+                engine.handle_tool_call(
+                    "open_items",
+                    {"action": "resolve", "text": "draft reply to vendor waiting for approval"},
+                )
+            )
+            self.assertTrue(res_2["ok"])
+            self.assertEqual(res_2["resolved"]["id"], "2")
+            self.assertEqual(res_2["remaining"], 0)
+
+            res_missing = json.loads(
+                engine.handle_tool_call("open_items", {"action": "resolve", "id": "99"})
+            )
+            self.assertFalse(res_missing["ok"])
+            self.assertIn("not found", res_missing["error"].lower())
+
+    def test_open_items_persist_across_resets_and_appear_first_in_handoff(self) -> None:
+        """Verify open items survive multiple resets, list first in handoff, and honor max_handoff_chars."""
+        t0: float = 1_700_000_000.0
+        t_box: list[float] = [t0]
+
+        with tempfile.TemporaryDirectory(prefix="hermes-fresh-ctx-reset-") as tmp_dir:
+            storage = Path(tmp_dir)
+            probe = FakeRuntimeProbe(
+                running_processes=[
+                    {
+                        "session_id": "proc_bg",
+                        "command": "npm run watch",
+                        "status": "running",
+                        "uptime_seconds": 30 * 3600,
+                    }
+                ]
+            )
+            cfg = FreshContextConfig(gap_minutes=180, max_handoff_chars=420)
+            engine, comp, _ = _make_engine(
+                config=cfg, probe=probe, storage_dir=storage, clock=lambda: t_box[0]
+            )
+            engine.on_session_start("sid-chat", conversation_id="agent:main:local:dm:chat-1")
+
+            add_a = json.loads(
+                engine.handle_tool_call(
+                    "open_items",
+                    {"action": "add", "text": "User chose Postgres over SQLite for billing"},
+                )
+            )
+            add_b = json.loads(
+                engine.handle_tool_call(
+                    "open_items",
+                    {"action": "add", "text": "Promised to follow up with billing migration checklist"},
+                )
+            )
+            self.assertTrue(add_a["ok"])
+            self.assertTrue(add_b["ok"])
+
+            t_reset_1: float = t0 + 4 * 3600
+            t_box[0] = t_reset_1
+            messages_1 = [
+                _msg(
+                    "user",
+                    "Let's evaluate Postgres vs SQLite for the new billing service, compare replication, "
+                    "backup tooling, operational complexity, and migration costs in detail. " * 3,
+                    ts=t0,
+                ),
+                _msg(
+                    "assistant",
+                    "Here is the detailed comparison covering replication, backups, locking, and deployment. "
+                    "I also wrote the migration outline to /tmp/billing-draft.md.\n- [ ] Verify backup retention",
+                    ts=t0 + 20,
+                    tool_calls=[
+                        {
+                            "id": "call_oi_1",
+                            "type": "function",
+                            "function": {
+                                "name": "open_items",
+                                "arguments": '{"action": "add", "text": "User chose Postgres over SQLite for billing"}',
+                            },
+                        }
+                    ],
+                ),
+                _msg("tool", json.dumps(add_a), ts=t0 + 21, tool_call_id="call_oi_1"),
+                _msg(
+                    "assistant",
+                    "Recorded the Postgres decision and saved the migration outline at /tmp/billing-draft.md.",
+                    ts=t0 + 25,
+                ),
+                _msg("user", "Switch topic: check today's weather.", ts=t_reset_1, persisted=False),
+            ]
+
+            self.assertTrue(engine.should_compress_preflight(messages_1))
+            out_1 = engine.compress(messages_1)
+            self.assertEqual(len(comp.compress_calls), 0)
+            self.assertEqual(len(out_1), 3)
+
+            handoff_1: str = out_1[0]["content"]
+            self.assertLessEqual(len(handoff_1), cfg.max_handoff_chars)
+            self.assertIn("Open items:", handoff_1)
+            self.assertIn("[#1] User chose Postgres over SQLite for billing", handoff_1)
+            self.assertIn("[#2] Promised to follow up with billing migration checklist", handoff_1)
+            self.assertIn("session_search", handoff_1)
+            # Open items appear before any fallback pattern sections.
+            oi_pos: int = handoff_1.index("Open items:")
+            for section_label in ("Open drafts:", "Pending decisions:", "Running jobs:"):
+                if section_label in handoff_1:
+                    self.assertLess(oi_pos, handoff_1.index(section_label))
+
+            # Simulate Hermes's post-compaction on_session_start notification.
+            engine.on_session_start(
+                "sid-chat",
+                boundary_reason="compression",
+                old_session_id="sid-chat",
+                conversation_id="agent:main:local:dm:chat-1",
+            )
+            listed_after_r1 = json.loads(engine.handle_tool_call("open_items", {"action": "list"}))
+            self.assertEqual(listed_after_r1["count"], 2)
+
+            # Second idle reset later: items still persist until resolved.
+            t_reset_2: float = t_reset_1 + 5 * 3600
+            t_box[0] = t_reset_2
+            messages_2 = [
+                _msg("user", "Long weather and travel planning discussion " * 12, ts=t_reset_1),
+                _msg("assistant", "Travel itinerary and weather forecast summary complete. " * 6, ts=t_reset_1 + 20),
+                _msg("user", "Evening check-in.", ts=t_reset_2, persisted=False),
+            ]
+            self.assertTrue(engine.should_compress_preflight(messages_2))
+            out_2 = engine.compress(messages_2)
+            self.assertIn("[#1] User chose Postgres over SQLite for billing", out_2[0]["content"])
+            self.assertIn("[#2] Promised to follow up with billing migration checklist", out_2[0]["content"])
+
+            # Resolve both items -> third reset emits no Open items section.
+            engine.handle_tool_call("open_items", {"action": "resolve", "id": "1"})
+            engine.handle_tool_call("open_items", {"action": "resolve", "id": "2"})
+            probe.running_processes = []
+            t_reset_3: float = t_reset_2 + 5 * 3600
+            t_box[0] = t_reset_3
+            messages_3 = [
+                _msg("user", "Long evening recap of all tasks completed today. " * 10, ts=t_reset_2),
+                _msg("assistant", "Everything is wrapped up cleanly for tonight.", ts=t_reset_2 + 20),
+                _msg("user", "Morning!", ts=t_reset_3, persisted=False),
+            ]
+            out_3 = engine.compress(messages_3)
+            self.assertEqual(len(out_3), 2)
+            self.assertEqual(out_3[0]["role"], "assistant")
+
+    def test_open_items_caps_age_limit_and_renewal(self) -> None:
+        """Verify max_items cap, max_item_chars truncation, age limit expiry, and renewal."""
+        t0: float = 1_700_000_000.0
+        t_box: list[float] = [t0]
+
+        with tempfile.TemporaryDirectory(prefix="hermes-fresh-ctx-caps-") as tmp_dir:
+            storage = Path(tmp_dir)
+            cfg = FreshContextConfig(
+                gap_minutes=180,
+                open_items_max_items=2,
+                open_items_max_item_chars=30,
+                open_items_max_age_days=14.0,
+            )
+            engine, _, _ = _make_engine(config=cfg, storage_dir=storage, clock=lambda: t_box[0])
+            engine.on_session_start("sid-cap", conversation_id="conv-cap")
+
+            long_res = json.loads(
+                engine.handle_tool_call(
+                    "open_items",
+                    {"action": "add", "text": "A very long open item description that exceeds thirty characters"},
+                )
+            )
+            self.assertTrue(long_res["ok"])
+            self.assertTrue(long_res["truncated"])
+            self.assertLessEqual(len(long_res["item"]["text"]), 30)
+            self.assertTrue(long_res["item"]["text"].endswith("..."))
+
+            second_res = json.loads(
+                engine.handle_tool_call("open_items", {"action": "add", "text": "Second open item"})
+            )
+            self.assertTrue(second_res["ok"])
+
+            # Cap enforced at 2 active items.
+            over_cap = json.loads(
+                engine.handle_tool_call("open_items", {"action": "add", "text": "Third open item"})
+            )
+            self.assertFalse(over_cap["ok"])
+            self.assertEqual(over_cap["max_items"], 2)
+            self.assertEqual(over_cap["count"], 2)
+
+            # Renew item 2 on day 10 so only item 1 expires on day 15.
+            t_box[0] = t0 + 10 * 86400.0
+            renew_2 = json.loads(
+                engine.handle_tool_call("open_items", {"action": "add", "text": "Second open item"})
+            )
+            self.assertTrue(renew_2["ok"])
+            self.assertTrue(renew_2["renewed"])
+
+            t_box[0] = t0 + 15 * 86400.0
+            listed = json.loads(engine.handle_tool_call("open_items", {"action": "list"}))
+            self.assertTrue(listed["ok"])
+            self.assertEqual([it["id"] for it in listed["items"]], ["2"])
+
+            # Expired item 1 no longer counts toward the cap, so adding a new item succeeds.
+            third_now_ok = json.loads(
+                engine.handle_tool_call("open_items", {"action": "add", "text": "Third open item"})
+            )
+            self.assertTrue(third_now_ok["ok"])
+            self.assertEqual(third_now_ok["item"]["id"], "3")
+            self.assertEqual(third_now_ok["count"], 2)
+
+            # On day 25, item 2 (last renewed day 10 -> 15 days old) expires too.
+            t_box[0] = t0 + 25 * 86400.0
+            listed_late = json.loads(engine.handle_tool_call("open_items", {"action": "list"}))
+            self.assertEqual([it["id"] for it in listed_late["items"]], ["3"])
+
+    def test_open_items_config_and_feature_off_behavior_unchanged(self) -> None:
+        """Verify nested/flat/shorthand config parsing and unchanged behavior when feature is off."""
+        cfg_nested = FreshContextConfig.from_mapping(
+            {
+                "open_items": {
+                    "enabled": False,
+                    "max_items": 7,
+                    "max_item_chars": 120,
+                    "max_age_days": 30,
+                }
+            }
+        )
+        self.assertFalse(cfg_nested.open_items_enabled)
+        self.assertEqual(cfg_nested.open_items_max_items, 7)
+        self.assertEqual(cfg_nested.open_items_max_item_chars, 120)
+        self.assertEqual(cfg_nested.open_items_max_age_days, 30.0)
+
+        cfg_shorthand = FreshContextConfig.from_mapping({"open_items": False})
+        self.assertFalse(cfg_shorthand.open_items_enabled)
+
+        cfg_flat = FreshContextConfig.from_mapping(
+            {
+                "open_items_enabled": True,
+                "open_items_max_items": 5,
+                "open_items_max_item_chars": 80,
+                "open_items_max_age_days": 0,
+            }
+        )
+        self.assertTrue(cfg_flat.open_items_enabled)
+        self.assertEqual(cfg_flat.open_items_max_items, 5)
+        self.assertEqual(cfg_flat.open_items_max_item_chars, 80)
+        self.assertEqual(cfg_flat.open_items_max_age_days, 0.0)
+
+        t0: float = 1_700_000_000.0
+        t_next: float = t0 + 4 * 3600
+        with tempfile.TemporaryDirectory(prefix="hermes-fresh-ctx-off-") as tmp_dir:
+            storage = Path(tmp_dir)
+            # Pre-populate an item with feature on, then verify feature off ignores it completely.
+            on_engine, _, _ = _make_engine(storage_dir=storage, now=t0)
+            on_engine.on_session_start("sid-off", conversation_id="conv-off")
+            on_engine.handle_tool_call(
+                "open_items", {"action": "add", "text": "Should not appear when disabled"}
+            )
+
+            off_cfg = FreshContextConfig(gap_minutes=180, open_items_enabled=False)
+            off_engine, _, _ = _make_engine(config=off_cfg, storage_dir=storage, now=t_next)
+            off_engine.on_session_start("sid-off", conversation_id="conv-off")
+            self.assertEqual(off_engine.get_tool_schemas(), [])
+            disabled_call = json.loads(
+                off_engine.handle_tool_call("open_items", {"action": "list"})
+            )
+            self.assertFalse(disabled_call["ok"])
+            self.assertIn("disabled", disabled_call["error"].lower())
+
+            messages = [
+                _msg("user", "Detailed discussion about yesterday's deploy logs. " * 6, ts=t0),
+                _msg("assistant", "All services deployed cleanly.", ts=t0 + 20),
+                _msg("user", "What is the weather today?", ts=t_next, persisted=False),
+            ]
+            out = off_engine.compress(messages)
+            # No handoff message emitted (matches v0.1.0 behavior).
+            self.assertEqual(len(out), 2)
+            self.assertEqual(out[0]["role"], "assistant")
+            self.assertEqual(out[1]["content"], "What is the weather today?")
+
+    def test_open_items_fail_open_paths(self) -> None:
+        """Verify corrupt files, storage I/O failures, and bad tool inputs fail open cleanly."""
+        t0: float = 1_700_000_000.0
+        t_next: float = t0 + 4 * 3600
+
+        with tempfile.TemporaryDirectory(prefix="hermes-fresh-ctx-corrupt-") as tmp_dir:
+            storage = Path(tmp_dir)
+            store = _PLUGIN.OpenItemsStore(storage_dir=storage)
+            engine, _, _ = _make_engine(open_items_store=store, now=t_next)
+
+            # Unbound conversation and invalid tool/action return clean JSON errors.
+            no_conv = json.loads(engine.handle_tool_call("open_items", {"action": "list"}))
+            self.assertFalse(no_conv["ok"])
+            unknown_tool = json.loads(engine.handle_tool_call("other_tool", {}))
+            self.assertFalse(unknown_tool["ok"])
+
+            engine.on_session_start("sid-bad", conversation_id="conv-bad")
+            bad_action = json.loads(engine.handle_tool_call("open_items", {"action": "drop"}))
+            self.assertFalse(bad_action["ok"])
+            empty_add = json.loads(engine.handle_tool_call("open_items", {"action": "add", "text": "   "}))
+            self.assertFalse(empty_add["ok"])
+
+            # Write corrupt JSON to the conversation's open-items file.
+            corrupt_path = store._conversation_path("conv-bad")
+            corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+            corrupt_path.write_text("{not valid json", encoding="utf-8")
+
+            list_corrupt = json.loads(engine.handle_tool_call("open_items", {"action": "list"}))
+            self.assertFalse(list_corrupt["ok"])
+
+            # Reset still succeeds cleanly with fallback handoff despite corrupt open-items file.
+            messages = [
+                _msg("user", "Long earlier discussion before corrupt file test. " * 8, ts=t0),
+                _msg(
+                    "assistant",
+                    "Saved notes to /tmp/fallback-draft.md and finished the review.",
+                    ts=t0 + 20,
+                ),
+                _msg("user", "New topic after break.", ts=t_next, persisted=False),
+            ]
+            self.assertTrue(engine.should_compress_preflight(messages))
+            out = engine.compress(messages)
+            self.assertEqual(len(out), 3)
+            self.assertIn("Open drafts: /tmp/fallback-draft.md", out[0]["content"])
+            self.assertNotIn("Open items:", out[0]["content"])
+
+        # Raising store (e.g. deleted profile FileNotFoundError) also fails open.
+        class _BrokenStore:
+            def list_items(self, *args: Any, **kwargs: Any) -> list[Any]:
+                raise FileNotFoundError("profile deleted")
+
+            def add_item(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                raise PermissionError("read-only dir")
+
+            def resolve_item(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                raise OSError("disk full")
+
+        broken_engine, _, _ = _make_engine(open_items_store=_BrokenStore(), now=t_next)
+        broken_engine.on_session_start("sid-err", conversation_id="conv-err")
+        for args in (
+            {"action": "list"},
+            {"action": "add", "text": "something"},
+            {"action": "resolve", "id": "1"},
+        ):
+            parsed = json.loads(broken_engine.handle_tool_call("open_items", args))
+            self.assertFalse(parsed["ok"])
+            self.assertIn("error", parsed)
+
+        messages_clean = [
+            _msg("user", "Earlier topic that should still reset cleanly. " * 6, ts=t0),
+            _msg("assistant", "All done with that topic.", ts=t0 + 15),
+            _msg("user", "Fresh question.", ts=t_next, persisted=False),
+        ]
+        self.assertTrue(broken_engine.should_compress_preflight(messages_clean))
+        out_clean = broken_engine.compress(messages_clean)
+        self.assertEqual(len(out_clean), 2)
+
+    def test_hermes_tool_injection_dispatch_routing_and_plugin_data_dir(self) -> None:
+        """Verify Hermes's real tool injection, sequential routing, toolset gate, and plugin_data_dir."""
+        from types import SimpleNamespace
+
+        from agent.agent_init import _inject_context_engine_tools
+        from agent.inline_tool_executors import is_context_engine_tool
+        from agent.tool_dispatch_helpers import _plan_tool_batch_segments
+        from hermes_cli.tools_config import _get_platform_tools
+
+        old_hermes_home: Optional[str] = os.environ.get("HERMES_HOME")
+        with tempfile.TemporaryDirectory(prefix="hermes-fresh-ctx-home-") as tmp_dir:
+            os.environ["HERMES_HOME"] = tmp_dir
+            try:
+                enabled = _get_platform_tools({"context": {"engine": "fresh-context"}}, "cli")
+                self.assertIn("context_engine", enabled)
+
+                # Default OpenItemsStore (no storage_dir override) writes under plugin_data_dir.
+                engine, _, _ = _make_engine(now=1_700_000_000.0)
+                stub_agent = SimpleNamespace(
+                    context_compressor=engine,
+                    tools=[],
+                    valid_tool_names=set(),
+                    enabled_toolsets=sorted(enabled),
+                    session_id="local-test-sid",
+                    platform="desktop",
+                    model="test-model",
+                    _gateway_session_key="agent:main:local:dm:local-test-sid",
+                )
+                _inject_context_engine_tools(stub_agent)
+
+                tool_names = [t["function"]["name"] for t in stub_agent.tools]
+                self.assertEqual(tool_names, ["open_items"])
+                self.assertIn("open_items", stub_agent.valid_tool_names)
+                self.assertTrue(is_context_engine_tool(stub_agent, "open_items"))
+
+                # Batch planner keeps open_items on the sequential path where context-engine dispatch runs.
+                tc = SimpleNamespace(
+                    function=SimpleNamespace(
+                        name="open_items",
+                        arguments='{"action": "list"}',
+                    )
+                )
+                segments = _plan_tool_batch_segments([tc])
+                self.assertEqual(len(segments), 1)
+                self.assertEqual(segments[0][0], "sequential")
+
+                # Adding via handle_tool_call persists inside <HERMES_HOME>/plugin-data/fresh-context/open_items/.
+                res = json.loads(
+                    engine.handle_tool_call(
+                        "open_items", {"action": "add", "text": "Stored in plugin data dir"}
+                    )
+                )
+                self.assertTrue(res["ok"])
+                expected_dir = Path(tmp_dir) / "plugin-data" / "fresh-context" / "open_items"
+                self.assertTrue(expected_dir.is_dir())
+                self.assertEqual(len(list(expected_dir.glob("*.json"))), 1)
+            finally:
+                if old_hermes_home is None:
+                    os.environ.pop("HERMES_HOME", None)
+                else:
+                    os.environ["HERMES_HOME"] = old_hermes_home
 
 
 if __name__ == "__main__":

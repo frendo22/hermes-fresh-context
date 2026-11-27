@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Tuple
 
@@ -13,6 +14,10 @@ DEFAULT_OVERNIGHT_MIN_GAP_MINUTES: int = 30
 DEFAULT_MAX_HANDOFF_CHARS: int = 1200
 DEFAULT_MIN_MESSAGES_TO_RESET: int = 2
 DEFAULT_STALE_PROCESS_MAX_AGE_HOURS: float = 24.0
+DEFAULT_OPEN_ITEMS_ENABLED: bool = True
+DEFAULT_OPEN_ITEMS_MAX_ITEMS: int = 20
+DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS: int = 200
+DEFAULT_OPEN_ITEMS_MAX_AGE_DAYS: float = 14.0
 
 
 def parse_hhmm(value: Any) -> Optional[Tuple[int, int]]:
@@ -51,6 +56,8 @@ def _coerce_float(value: Any, default: float, *, minimum: float = 0.0) -> float:
     try:
         parsed: float = float(value)
     except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
         return default
     if parsed < minimum:
         return minimum
@@ -96,6 +103,10 @@ class FreshContextConfig:
     check_assistant_question: bool = True
     check_assistant_draft: bool = True
     always_include_search_pointer: bool = False
+    open_items_enabled: bool = DEFAULT_OPEN_ITEMS_ENABLED
+    open_items_max_items: int = DEFAULT_OPEN_ITEMS_MAX_ITEMS
+    open_items_max_item_chars: int = DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS
+    open_items_max_age_days: float = DEFAULT_OPEN_ITEMS_MAX_AGE_DAYS
 
     @classmethod
     def from_mapping(cls, raw: Optional[Mapping[str, Any]]) -> "FreshContextConfig":
@@ -118,6 +129,45 @@ class FreshContextConfig:
             if parse_hhmm(raw_start) is not None and parse_hhmm(raw_end) is not None:
                 quiet_start = str(raw_start).strip()
                 quiet_end = str(raw_end).strip()
+
+        open_items_raw: Any = raw.get("open_items")
+        if isinstance(open_items_raw, (bool, str)):
+            open_items_enabled: bool = _coerce_bool(open_items_raw, DEFAULT_OPEN_ITEMS_ENABLED)
+            open_items_max_items: int = _coerce_int(
+                raw.get("open_items_max_items"), DEFAULT_OPEN_ITEMS_MAX_ITEMS, minimum=1
+            )
+            open_items_max_item_chars: int = _coerce_int(
+                raw.get("open_items_max_item_chars"), DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS, minimum=20
+            )
+            open_items_max_age_days: float = _coerce_float(
+                raw.get("open_items_max_age_days"), DEFAULT_OPEN_ITEMS_MAX_AGE_DAYS, minimum=0.0
+            )
+        elif isinstance(open_items_raw, Mapping):
+            open_items_enabled = _coerce_bool(
+                open_items_raw.get("enabled"), DEFAULT_OPEN_ITEMS_ENABLED
+            )
+            open_items_max_items = _coerce_int(
+                open_items_raw.get("max_items"), DEFAULT_OPEN_ITEMS_MAX_ITEMS, minimum=1
+            )
+            open_items_max_item_chars = _coerce_int(
+                open_items_raw.get("max_item_chars"), DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS, minimum=20
+            )
+            open_items_max_age_days = _coerce_float(
+                open_items_raw.get("max_age_days"), DEFAULT_OPEN_ITEMS_MAX_AGE_DAYS, minimum=0.0
+            )
+        else:
+            open_items_enabled = _coerce_bool(
+                raw.get("open_items_enabled"), DEFAULT_OPEN_ITEMS_ENABLED
+            )
+            open_items_max_items = _coerce_int(
+                raw.get("open_items_max_items"), DEFAULT_OPEN_ITEMS_MAX_ITEMS, minimum=1
+            )
+            open_items_max_item_chars = _coerce_int(
+                raw.get("open_items_max_item_chars"), DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS, minimum=20
+            )
+            open_items_max_age_days = _coerce_float(
+                raw.get("open_items_max_age_days"), DEFAULT_OPEN_ITEMS_MAX_AGE_DAYS, minimum=0.0
+            )
 
         return cls(
             gap_minutes=_coerce_int(raw.get("gap_minutes"), DEFAULT_GAP_MINUTES, minimum=0),
@@ -149,6 +199,10 @@ class FreshContextConfig:
             always_include_search_pointer=_coerce_bool(
                 raw.get("always_include_search_pointer"), False
             ),
+            open_items_enabled=open_items_enabled,
+            open_items_max_items=open_items_max_items,
+            open_items_max_item_chars=open_items_max_item_chars,
+            open_items_max_age_days=open_items_max_age_days,
         )
 
 

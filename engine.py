@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import logging
 import time
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from agent.context_engine import ContextEngine
@@ -22,6 +25,13 @@ from .handoff import (
     build_handoff_text,
     collect_handoff_items,
     make_handoff_message,
+)
+from .open_items import (
+    OPEN_ITEMS_TOOL_NAME,
+    OPEN_ITEMS_TOOL_SCHEMA,
+    OpenItem,
+    OpenItemsStore,
+    format_open_item_for_handoff,
 )
 
 logger = logging.getLogger(__name__)
@@ -144,6 +154,8 @@ class FreshContextEngine(ContextEngine):
         compressor: Optional[ContextEngine] = None,
         runtime_probe: Optional[RuntimeStateProbe] = None,
         topic_judge: Optional[TopicContinuationJudge] = None,
+        open_items_store: Optional[OpenItemsStore] = None,
+        storage_dir: Optional[Path] = None,
         clock: Callable[[], float] = time.time,
         context_length: int = 200000,
         model: str = "",
@@ -170,6 +182,11 @@ class FreshContextEngine(ContextEngine):
             self._runtime_probe: RuntimeStateProbe = runtime_probe
         else:
             self._runtime_probe = HermesRuntimeStateProbe()
+
+        if open_items_store is not None:
+            self._open_items_store: OpenItemsStore = open_items_store
+        else:
+            self._open_items_store = OpenItemsStore(storage_dir=storage_dir)
 
         self._topic_judge: Optional[TopicContinuationJudge] = topic_judge
         self._clock: Callable[[], float] = clock
@@ -242,6 +259,30 @@ class FreshContextEngine(ContextEngine):
         )
         return (decision, lookup)
 
+    def _conversation_key(self) -> str:
+        """Stable per-conversation storage key across resets (conversation_id, else session_id)."""
+        if self._session_key:
+            return self._session_key
+        return self._session_id
+
+    def _read_open_items_for_handoff(self) -> list[str]:
+        """Read non-expired open items for the current conversation; fails open to []."""
+        if not self.config.open_items_enabled:
+            return []
+        conv_key: str = self._conversation_key()
+        if not conv_key:
+            return []
+        try:
+            stored: list[OpenItem] = self._open_items_store.list_items(
+                conv_key,
+                now=self._clock(),
+                max_age_days=self.config.open_items_max_age_days,
+            )
+            return [format_open_item_for_handoff(item) for item in stored]
+        except Exception as exc:
+            logger.warning("fresh-context open_items read failed; failing open: %s", exc)
+            return []
+
     def _build_fresh_messages(
         self,
         messages: list[dict[str, Any]],
@@ -261,7 +302,12 @@ class FreshContextEngine(ContextEngine):
         else:
             non_system_prior = prior
 
-        items: HandoffItems = collect_handoff_items(non_system_prior, decision.pending)
+        recorded_open_items: list[str] = self._read_open_items_for_handoff()
+        items: HandoffItems = collect_handoff_items(
+            non_system_prior,
+            decision.pending,
+            open_items=recorded_open_items,
+        )
         handoff_text: str = build_handoff_text(
             items,
             max_chars=self.config.max_handoff_chars,
@@ -473,10 +519,18 @@ class FreshContextEngine(ContextEngine):
             return True
 
     def on_session_start(self, session_id: str, **kwargs: Any) -> None:
+        prev_session_id: str = self._session_id
         self._session_id = session_id or self._session_id
         conv_id: Any = kwargs.get("conversation_id")
         if isinstance(conv_id, str) and conv_id:
             self._session_key = conv_id
+        elif (
+            kwargs.get("boundary_reason") != "compression"
+            and session_id
+            and prev_session_id
+            and session_id != prev_session_id
+        ):
+            self._session_key = ""
         logger.info(
             "fresh-context session_start: session_id=%s conversation_id=%s scope_id=%s",
             self._session_id,
@@ -500,6 +554,7 @@ class FreshContextEngine(ContextEngine):
 
     def on_session_reset(self) -> None:
         super().on_session_reset()
+        self._session_key = ""
         self._last_decision = None
         self.fresh_context_resets = 0
         try:
@@ -529,10 +584,102 @@ class FreshContextEngine(ContextEngine):
         )
         self._sync_from_compressor()
 
+    def get_tool_schemas(self) -> list[dict[str, Any]]:
+        """Expose the static open_items tool schema when open items tracking is enabled."""
+        try:
+            if not self.config.open_items_enabled:
+                return []
+            return [copy.deepcopy(OPEN_ITEMS_TOOL_SCHEMA)]
+        except Exception as exc:
+            logger.warning("fresh-context get_tool_schemas failed; failing open: %s", exc)
+            return []
+
+    def handle_tool_call(
+        self,
+        name: str,
+        args: dict[str, Any],
+        **kwargs: Any,
+    ) -> str:
+        """Handle calls to the open_items tool. Always returns a JSON string and fails open."""
+        if name != OPEN_ITEMS_TOOL_NAME:
+            return json.dumps({"ok": False, "error": f"Unknown context engine tool: {name}"})
+        if not self.config.open_items_enabled:
+            return json.dumps({"ok": False, "error": "open_items is disabled"})
+
+        try:
+            if not isinstance(args, Mapping):
+                return json.dumps({"ok": False, "error": "Tool arguments must be a JSON object."})
+            action: str = str(args.get("action") or "").strip().lower()
+            conv_key: str = self._conversation_key()
+            if not conv_key:
+                return json.dumps({"ok": False, "error": "No active conversation id."})
+            now_ts: float = float(self._clock())
+
+            if action == "list":
+                items: list[OpenItem] = self._open_items_store.list_items(
+                    conv_key,
+                    now=now_ts,
+                    max_age_days=self.config.open_items_max_age_days,
+                )
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "action": "list",
+                        "items": [item.to_dict() for item in items],
+                        "count": len(items),
+                    },
+                    ensure_ascii=False,
+                )
+
+            if action == "add":
+                raw_text: Any = args.get("text")
+                if not isinstance(raw_text, str):
+                    return json.dumps(
+                        {"ok": False, "action": "add", "error": "Provide a non-empty 'text' string."}
+                    )
+                payload: dict[str, Any] = self._open_items_store.add_item(
+                    conv_key,
+                    raw_text,
+                    now=now_ts,
+                    max_items=self.config.open_items_max_items,
+                    max_item_chars=self.config.open_items_max_item_chars,
+                    max_age_days=self.config.open_items_max_age_days,
+                )
+                return json.dumps(payload, ensure_ascii=False)
+
+            if action == "resolve":
+                raw_id: Any = args.get("id")
+                raw_text = args.get("text")
+                text_arg: str = ""
+                if isinstance(raw_text, str):
+                    text_arg = raw_text
+                id_arg: str = ""
+                if raw_id is not None and not isinstance(raw_id, bool):
+                    id_arg = str(raw_id)
+                payload = self._open_items_store.resolve_item(
+                    conv_key,
+                    item_id=id_arg,
+                    text=text_arg,
+                    now=now_ts,
+                    max_age_days=self.config.open_items_max_age_days,
+                )
+                return json.dumps(payload, ensure_ascii=False)
+
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"Invalid action {action!r}; expected one of 'add', 'resolve', 'list'.",
+                }
+            )
+        except Exception as exc:
+            logger.warning("fresh-context handle_tool_call(%s) failed; failing open: %s", name, exc)
+            return json.dumps({"ok": False, "error": f"open_items error: {exc}"})
+
     def get_status(self) -> dict[str, Any]:
         status: dict[str, Any] = super().get_status()
         status["fresh_context_resets"] = self.fresh_context_resets
         status["gap_minutes"] = self.config.gap_minutes
+        status["open_items_enabled"] = self.config.open_items_enabled
         if self._last_decision is not None:
             status["last_reset_reason"] = self._last_decision.reason
         return status
@@ -556,6 +703,7 @@ class FreshContextEngine(ContextEngine):
             compressor=inner_clone,
             runtime_probe=self._runtime_probe,
             topic_judge=self._topic_judge,
+            open_items_store=self._open_items_store,
             clock=self._clock,
             context_length=self.context_length,
         )

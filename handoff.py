@@ -27,13 +27,15 @@ _DECISION_LINE_RE: re.Pattern[str] = re.compile(
 class HandoffItems:
     """Structured open items extracted without an LLM call."""
 
+    open_items: list[str] = field(default_factory=list)
     open_drafts: list[str] = field(default_factory=list)
     pending_decisions: list[str] = field(default_factory=list)
     running_jobs: list[str] = field(default_factory=list)
 
     def is_empty(self) -> bool:
         return (
-            len(self.open_drafts) == 0
+            len(self.open_items) == 0
+            and len(self.open_drafts) == 0
             and len(self.pending_decisions) == 0
             and len(self.running_jobs) == 0
         )
@@ -93,9 +95,17 @@ def _extract_open_todos(messages: Sequence[Mapping[str, Any]]) -> list[str]:
 def collect_handoff_items(
     prior_messages: Sequence[Mapping[str, Any]],
     pending: PendingState,
+    *,
+    open_items: Optional[Sequence[str]] = None,
 ) -> HandoffItems:
-    """Extract open drafts, pending decisions, and long-running jobs from prior turns."""
+    """Combine recorded open items with pattern-detected drafts, decisions, and running jobs."""
     items: HandoffItems = HandoffItems()
+
+    if open_items:
+        for entry in open_items:
+            cleaned: str = " ".join(str(entry).split()).strip()
+            if cleaned and cleaned not in items.open_items:
+                items.open_items.append(cleaned)
 
     for draft in pending.open_drafts:
         _append_unique(items.open_drafts, draft)
@@ -155,6 +165,10 @@ def build_handoff_text(
         return ""
 
     lines: list[str] = [FRESH_CONTEXT_HANDOFF_PREFIX]
+    if items.open_items:
+        lines.append("Open items:")
+        for entry in items.open_items:
+            lines.append(f"- {entry}")
     if items.open_drafts:
         lines.append("Open drafts: " + "; ".join(items.open_drafts))
     if items.pending_decisions:

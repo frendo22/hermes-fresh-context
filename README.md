@@ -5,11 +5,12 @@ A Hermes Agent context engine plugin that keeps one permanent conversation (such
 ## What it does
 
 - Wraps Hermes's built-in `ContextCompressor` so normal size-based compaction and manual `/compress` keep working.
+- Exposes an `open_items` tool (`add`, `resolve`, `list`) so the agent can record short-lived decisions, drafts waiting for approval, and promises for later as the conversation goes, and resolve them when done. Open items are stored per conversation, capped in count and length, and expire after 14 days by default unless renewed.
 - Before answering a new human message, checks how old the previous **human** message is.
 - Ignores non-human messages (cron reports, background process notifications, internal notifications, bot-to-bot DMs, synthetic scaffolding) when measuring the gap.
 - Checks for pending state before resetting: unanswered tool calls, running background processes, active delegated subagents, pending approvals or clarify prompts, or an unanswered assistant question/draft.
-- When the gap (or optional quiet-hours/overnight boundary) is reached and nothing is pending, replaces the active working context with a short deterministic handoff (or empty when nothing is open) via Hermes's standard in-place compaction commit. Older turns stay in the same session, stay visible in history, and become searchable via `session_search`.
-- Fails open: any error in fresh-context logic leaves the conversation untouched.
+- When the gap (or optional quiet-hours/overnight boundary) is reached and nothing is pending, replaces the active working context with a short deterministic handoff via Hermes's standard in-place compaction commit. Unresolved open items are listed first, with pattern-based detection kept as a fallback and for running jobs (or empty when nothing is open). Older turns stay in the same session, stay visible in history, and become searchable via `session_search`.
+- Fails open: any error in fresh-context logic or open-items storage leaves the conversation untouched.
 
 ## Install
 
@@ -37,15 +38,23 @@ fresh_context:
   # overnight_reset_hour: 4
   # overnight_min_gap_minutes: 30
   max_handoff_chars: 1200
+  open_items:
+    enabled: true
+    max_items: 20
+    max_item_chars: 200
+    max_age_days: 14
 ```
 
-Set `context.engine: "compressor"` to disable and return to the built-in compressor.
+Flat keys (`open_items_enabled`, `open_items_max_items`, `open_items_max_item_chars`, `open_items_max_age_days`) and `open_items: false` are also accepted. Set `open_items_max_age_days: 0` (or `open_items.max_age_days: 0`) to disable expiry.
+
+Set `context.engine: "compressor"` to disable the plugin and return to the built-in compressor.
 
 ## What it touches
 
 - No network calls, no shell commands, no background processes, no credentials, no telemetry.
-- Reads only the active conversation and Hermes's in-process state for pending work (background processes, delegated subagents, approvals, clarify prompts).
-- The handoff is built deterministically from the conversation, with no extra model call.
+- Stores per-conversation open items as JSON files under the active profile's plugin data directory (`<HERMES_HOME>/plugin-data/fresh-context/open_items/`), using Hermes's public `plugins.plugin_storage.plugin_data_dir` helper. When `open_items` is disabled, nothing is written to disk and the `open_items` tool is not exposed.
+- Reads only the active conversation, its own open-items files, and Hermes's in-process state for pending work (background processes, delegated subagents, approvals, clarify prompts).
+- The handoff is built deterministically from the open-items list and the conversation, with no extra model call.
 - It wraps the built-in `ContextCompressor` and reads a few Hermes internals that are not yet part of the public plugin API, so a Hermes release can break it. It fails open when that happens.
 
 ## Tests
