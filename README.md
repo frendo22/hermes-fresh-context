@@ -75,6 +75,18 @@ Desktop, TUI, and CLI chats all use the default `cli` platform toolsets (pass `-
 python3 -m unittest discover -s tests
 ```
 
+## Changes
+
+### 0.2.0
+
+- Added the `open_items` tool (`add`, `resolve`, `list`) backed by per-conversation JSON storage under `<HERMES_HOME>/plugin-data/fresh-context/open_items/`.
+- Listed unresolved open items first in the fresh-context handoff, with pattern-based detection kept as a fallback and for running jobs.
+- Added `fresh_context.open_items` settings (`enabled`, `max_items`, `max_item_chars`, `max_age_days`, plus flat keys and `open_items: false`).
+
+### 0.1.0
+
+- Initial release: idle-gap and optional quiet-hours/overnight fresh-context resets wrapping Hermes's built-in `ContextCompressor`.
+
 ## License
 
 MIT

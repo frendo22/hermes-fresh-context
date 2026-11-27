@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import time
@@ -28,9 +27,9 @@ from .handoff import (
 )
 from .open_items import (
     OPEN_ITEMS_TOOL_NAME,
-    OPEN_ITEMS_TOOL_SCHEMA,
     OpenItem,
     OpenItemsStore,
+    build_open_items_tool_schema,
     format_open_item_for_handoff,
 )
 
@@ -589,7 +588,7 @@ class FreshContextEngine(ContextEngine):
         try:
             if not self.config.open_items_enabled:
                 return []
-            return [copy.deepcopy(OPEN_ITEMS_TOOL_SCHEMA)]
+            return [build_open_items_tool_schema(self.config.open_items_max_item_chars)]
         except Exception as exc:
             logger.warning("fresh-context get_tool_schemas failed; failing open: %s", exc)
             return []
@@ -707,5 +706,6 @@ class FreshContextEngine(ContextEngine):
             clock=self._clock,
             context_length=self.context_length,
         )
+        clone._hermes_cfg = dict(self._hermes_cfg)
         clone.model_thresholds = dict(self.model_thresholds)
         return clone

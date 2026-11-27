@@ -43,7 +43,7 @@ def _coerce_int(value: Any, default: int, *, minimum: int = 0) -> int:
         return default
     try:
         parsed: int = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if parsed < minimum:
         return minimum
@@ -81,7 +81,7 @@ def _coerce_optional_hour(value: Any) -> Optional[int]:
         return None
     try:
         parsed: int = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if parsed < 0 or parsed > 23:
         return None

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -13,48 +14,60 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
 
+from .config import DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS
+
 logger = logging.getLogger(__name__)
 
 OPEN_ITEMS_TOOL_NAME: str = "open_items"
 DEFAULT_PLUGIN_STORAGE_NAME: str = "fresh-context"
 
-# Keep the tool schema completely static so prompt caching stays intact across turns and resets.
-OPEN_ITEMS_TOOL_SCHEMA: dict[str, Any] = {
-    "name": OPEN_ITEMS_TOOL_NAME,
-    "description": (
-        "Track short-lived open items for this conversation so they survive idle context resets. "
-        "Call action='add' only when: "
-        "(1) the user made a decision, "
-        "(2) a draft is waiting for the user's approval, or "
-        "(3) something was promised for later. "
-        "Do NOT record lasting facts or user preferences here — those belong in memory. "
-        "Call action='resolve' with the item id as soon as an item is done, approved, or no longer relevant. "
-        "Call action='list' to inspect currently open items. "
-        "Re-adding an existing item refreshes its expiry."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["add", "resolve", "list"],
-                "description": "Operation to perform: add a new open item, resolve an existing item, or list open items.",
+
+def build_open_items_tool_schema(
+    max_item_chars: int = DEFAULT_OPEN_ITEMS_MAX_ITEM_CHARS,
+) -> dict[str, Any]:
+    """Build the open_items tool schema, static for a given max_item_chars config."""
+    return {
+        "name": OPEN_ITEMS_TOOL_NAME,
+        "description": (
+            "Track short-lived open items for this conversation so they survive idle context resets. "
+            "Call action='add' only when: "
+            "(1) the user made a decision, "
+            "(2) a draft is waiting for the user's approval, or "
+            "(3) something was promised for later. "
+            "Do NOT record lasting facts or user preferences here — those belong in memory. "
+            f"Keep each item to at most {max_item_chars} characters; longer text is truncated. "
+            "Call action='resolve' with the item id as soon as an item is done, approved, or no longer relevant. "
+            "Call action='list' to inspect currently open items. "
+            "Re-adding an existing item refreshes its expiry."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["add", "resolve", "list"],
+                    "description": "Operation to perform: add a new open item, resolve an existing item, or list open items.",
+                },
+                "text": {
+                    "type": "string",
+                    "description": (
+                        f"Short summary of the open item, at most {max_item_chars} characters "
+                        "(required for action='add'; "
+                        "optional exact-match fallback for action='resolve' when id is omitted)."
+                    ),
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Item id returned by add/list (used with action='resolve').",
+                },
             },
-            "text": {
-                "type": "string",
-                "description": (
-                    "Short summary of the open item (required for action='add'; "
-                    "optional exact-match fallback for action='resolve' when id is omitted)."
-                ),
-            },
-            "id": {
-                "type": "string",
-                "description": "Item id returned by add/list (used with action='resolve').",
-            },
+            "required": ["action"],
         },
-        "required": ["action"],
-    },
-}
+    }
+
+
+# Keep the default schema exported and byte-stable for prompt caching.
+OPEN_ITEMS_TOOL_SCHEMA: dict[str, Any] = build_open_items_tool_schema()
 
 _LOCK_STRIPES: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))
 
@@ -117,7 +130,7 @@ def _normalize_item_id(raw_id: Any) -> str:
 
 
 def _ensure_private_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         os.chmod(path, 0o700)
     except OSError:
@@ -244,9 +257,17 @@ class OpenItemsStore:
                 continue
             created_raw: Any = entry.get("created_at")
             updated_raw: Any = entry.get("updated_at")
-            if not isinstance(created_raw, (int, float)) or isinstance(created_raw, bool):
+            if (
+                not isinstance(created_raw, (int, float))
+                or isinstance(created_raw, bool)
+                or not math.isfinite(created_raw)
+            ):
                 continue
-            if not isinstance(updated_raw, (int, float)) or isinstance(updated_raw, bool):
+            if (
+                not isinstance(updated_raw, (int, float))
+                or isinstance(updated_raw, bool)
+                or not math.isfinite(updated_raw)
+            ):
                 updated_raw = created_raw
             items.append(
                 OpenItem(

@@ -911,6 +911,19 @@ class TestFreshContextEngine(unittest.TestCase):
             self.assertIn("promised", desc)
             self.assertIn("memory", desc)
             self.assertIn("resolve", desc)
+            self.assertIn("200 characters", desc)
+            self.assertIn("200 characters", schemas_a[0]["parameters"]["properties"]["text"]["description"])
+
+            custom_engine, _, _ = _make_engine(
+                config=FreshContextConfig(open_items_max_item_chars=120),
+                storage_dir=storage,
+                clock=lambda: t_box[0],
+            )
+            custom_a = custom_engine.get_tool_schemas()
+            custom_b = custom_engine.get_tool_schemas()
+            self.assertEqual(json.dumps(custom_a, sort_keys=True), json.dumps(custom_b, sort_keys=True))
+            self.assertIn("120 characters", custom_a[0]["description"])
+            self.assertIn("120 characters", custom_a[0]["parameters"]["properties"]["text"]["description"])
 
             listed_empty = json.loads(engine.handle_tool_call("open_items", {"action": "list"}))
             self.assertTrue(listed_empty["ok"])
@@ -1389,6 +1402,82 @@ class TestFreshContextEngine(unittest.TestCase):
                     os.environ.pop("HERMES_HOME", None)
                 else:
                     os.environ["HERMES_HOME"] = old_hermes_home
+
+    def test_prerelease_edge_cases_inf_config_nan_timestamps_clone_and_concurrency(self) -> None:
+        """Verify non-finite config/store values, clone _hermes_cfg retention, and concurrent writes."""
+        import threading
+
+        cfg_inf = FreshContextConfig.from_mapping(
+            {
+                "gap_minutes": float("inf"),
+                "overnight_reset_hour": float("inf"),
+                "open_items": {
+                    "max_items": float("inf"),
+                    "max_item_chars": float("-inf"),
+                    "max_age_days": float("nan"),
+                },
+            }
+        )
+        self.assertEqual(cfg_inf.gap_minutes, 180)
+        self.assertIsNone(cfg_inf.overnight_reset_hour)
+        self.assertEqual(cfg_inf.open_items_max_items, 20)
+        self.assertEqual(cfg_inf.open_items_max_item_chars, 200)
+        self.assertEqual(cfg_inf.open_items_max_age_days, 14.0)
+
+        with tempfile.TemporaryDirectory(prefix="hermes-fresh-ctx-edge-") as tmp_dir:
+            storage = Path(tmp_dir)
+            store = _PLUGIN.OpenItemsStore(storage_dir=storage)
+            t0: float = 1_700_000_000.0
+
+            # Non-finite created_at is skipped; non-finite updated_at falls back to created_at.
+            conv_path = store._conversation_path("conv-nan")
+            conv_path.parent.mkdir(parents=True, exist_ok=True)
+            conv_path.write_text(
+                '{"version": 1, "conversation_key": "conv-nan", "next_seq": 3, "items": ['
+                '{"id": "1", "text": "bad created", "created_at": NaN, "updated_at": 1700000000.0},'
+                '{"id": "2", "text": "bad updated", "created_at": 1700000000.0, "updated_at": Infinity}'
+                "]}\n",
+                encoding="utf-8",
+            )
+            loaded = store.list_items("conv-nan", now=t0 + 60.0, max_age_days=14.0)
+            self.assertEqual([item.id for item in loaded], ["2"])
+            self.assertEqual(loaded[0].updated_at, t0)
+
+            # Concurrent writers on the same conversation lose zero updates.
+            errors: list[BaseException] = []
+
+            def _worker(worker_idx: int) -> None:
+                try:
+                    for j in range(5):
+                        res = store.add_item(
+                            "conv-concurrent",
+                            f"Worker {worker_idx} item {j}",
+                            now=t0 + worker_idx * 10 + j,
+                            max_items=20,
+                            max_item_chars=200,
+                            max_age_days=14.0,
+                        )
+                        if not res.get("ok"):
+                            raise AssertionError(f"Unexpected failure: {res}")
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(idx,)) for idx in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            self.assertEqual(errors, [])
+            final_items = store.list_items("conv-concurrent", now=t0 + 100.0, max_age_days=14.0)
+            self.assertEqual(len(final_items), 20)
+            self.assertEqual(len({item.id for item in final_items}), 20)
+
+            # clone_for_agent preserves _hermes_cfg for downstream clones.
+            engine, _, _ = _make_engine(storage_dir=storage, now=t0)
+            engine._hermes_cfg = {"compression": {"threshold": 0.65}}
+            cloned = engine.clone_for_agent()
+            self.assertEqual(cloned._hermes_cfg, {"compression": {"threshold": 0.65}})
 
 
 if __name__ == "__main__":
