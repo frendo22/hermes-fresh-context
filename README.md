@@ -45,9 +45,21 @@ fresh_context:
     max_age_days: 14
 ```
 
-Flat keys (`open_items_enabled`, `open_items_max_items`, `open_items_max_item_chars`, `open_items_max_age_days`) and `open_items: false` are also accepted. Set `open_items_max_age_days: 0` (or `open_items.max_age_days: 0`) to disable expiry.
+Flat keys (`open_items_enabled`, `open_items_max_items`, `open_items_max_item_chars`, `open_items_max_age_days`) and `open_items: false` are also accepted. Set `open_items_max_age_days: 0` (or `open_items.max_age_days: 0`) to disable expiry. Items longer than `max_item_chars` are truncated, and the tool result includes `"truncated": true`.
 
 Set `context.engine: "compressor"` to disable the plugin and return to the built-in compressor.
+
+## Existing chats
+
+New chats receive the `open_items` tool right away. A long-lived chat that was already running before the plugin was enabled (such as an existing Desktop Bot Chat) keeps its earlier tool list across restarts until its tool list is refreshed.
+
+To expose `open_items` in an existing chat without starting a new one, run:
+
+```bash
+hermes tools enable context_engine
+```
+
+Desktop, TUI, and CLI chats all use the default `cli` platform toolsets (pass `--platform <name>` for a messaging platform, or `-p <profile>` for a named profile). On the next turn, the chat rebuilds its tool list once, which costs one prompt-cache rebuild. You can also start a new chat instead.
 
 ## What it touches
 
