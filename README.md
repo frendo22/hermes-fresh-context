@@ -54,6 +54,38 @@ Flat keys (`open_items_enabled`, `open_items_max_items`, `open_items_max_item_ch
 
 Set `context.engine: "compressor"` to disable the plugin and return to the built-in compressor.
 
+### Choosing `gap_minutes`
+
+`gap_minutes` (default `180`) is the idle gap between two human messages after which the next human message starts with a fresh working context. `0` turns the gap trigger off (quiet hours and the overnight boundary still apply when set). Set it in `config.yaml` as above, or from the CLI:
+
+```bash
+hermes config set fresh_context.gap_minutes 60
+hermes config get fresh_context.gap_minutes
+```
+
+`hermes config set` prints a notice that `fresh_context.gap_minutes` is not a recognized config key. The value is saved anyway and the plugin reads it. Restart the gateway after changing it. The engine's status dict (`get_status()`) reports the active value as `gap_minutes`.
+
+The gap sets a cost trade-off with the provider's prompt cache:
+
+- **Returns before the cache expires and before `gap_minutes`** reuse the cached conversation. Hermes's idle keep-alives extend this window (see [Hermes prompt-cache lifecycle](#hermes-prompt-cache-lifecycle)).
+- **Returns after the cache expired but before `gap_minutes`** keep the whole old context, which is sent again uncached and written to the cache again. Cache writes cost more than base input (on Anthropic, 1.25x for the 5-minute tier and 2x for the 1-hour tier, per Hermes's prompt-caching docs). On a large context this one rewrite can cost more than all the keep-alives of the idle stretch. Hermes's own cache-edge compaction shrinks the context first only when it is at least half of the compaction threshold.
+- **Returns after `gap_minutes`** start fresh: only the system prompt, tools and the short handoff are sent, so the rewrite is small. The cost is that the model loses the earlier working context and has to rely on the handoff, `open_items` and `session_search`.
+
+A gap close to the cache lifetime your chats use (for example 60 minutes for Anthropic's 1-hour tier) keeps the costly "cache expired, context kept" window short but resets more often. A longer gap keeps context across longer breaks and pays a full rewrite on each return inside that window. Check your provider's price list for the actual rates.
+
+## Hermes prompt-cache lifecycle
+
+Hermes keeps idle chats' prompt caches warm with keep-alives and, when those end, compacts or offloads the chat at the "cache edge" (see `prompt_caching` in the Hermes configuration docs). How this interacts with fresh-context:
+
+- **Keep-alives are not activity.** They are side requests that add no messages, so they never move or block the idle gap, which is measured only between human messages.
+- **The cache-edge compaction runs as a normal summary.** Hermes calls this engine's `compress()` without `force` or a focus topic. At that point the conversation ends with the assistant's reply, so fresh-context does not reset and hands the call to the built-in compressor. Hermes only compacts at the edge when the context is at least half of the compaction threshold; below that it only offloads old tool output.
+- **The edge summary does not restart the idle gap.** The summary row is not a human message, and the kept tail keeps the last human message with its original timestamp.
+- **Order in a long idle stretch:** keep-alives, then the edge compaction or offload, then the fresh-context reset on the next human message. When both a summary and a reset happen, the reset replaces the summary; the summary stays in the session history and is searchable with `session_search`.
+- **A conversation that ends with an unanswered human message** (for example a failed turn): if that message came at least `gap_minutes` after the previous human message (or crossed the quiet-hours or overnight boundary) and nothing is pending, the edge call runs the fresh-context reset instead of a summary. This is the same result that turn's own reset check would have produced, and the unanswered message stays last.
+- **On the 1-hour tier, keep-alives only help until the gap.** With `gap_minutes` at 60 or less, a return late enough to need the keep-alive is already past the gap, so the reset drops the cached conversation. At most the system prompt and tools part of the cache can still be reused.
+- **Keep `compression.idle_compact_after_seconds: 0`** (the Hermes default). Otherwise Hermes adds a third idle mechanism: the gateway can summarise an idle chat in the background before the fresh-context reset gets a chance to run.
+- Since 0.2.2 the engine forwards the compressor state that the cache-edge gate, turn preflight and compaction commit read and write (awaiting-usage flag, last compaction size, summary ratio, tail mode and budget, summary detection) to the built-in compressor. The summary-failure cooldown is not forwarded, because Hermes's turn-start preflight would then skip the fresh-context reset while a summary cooldown is active; the built-in compressor still applies the cooldown to its own summaries.
+
 ## Existing chats
 
 New chats receive the `open_items` tool right away. A long-lived chat that was already running before the plugin was enabled (such as an existing Desktop Bot Chat) keeps its earlier tool list across restarts until its tool list is refreshed.
@@ -83,6 +115,14 @@ python3 -m unittest discover -s tests
 ```
 
 ## Changes
+
+### 0.2.2
+
+- Forwarded the compressor state that Hermes reads from and writes to the context engine (`awaiting_real_usage_after_compression`, `last_compression_rough_tokens`, `summary_target_ratio`, `tail_mode`, `tail_token_budget`, `_is_context_summary_message`) to the wrapped built-in compressor. The prompt-cache edge gate now sees the awaiting-usage state, the last compaction size and the growth floor for this engine, and Hermes's idle-compaction check can read `summary_target_ratio` (it raised `AttributeError` before).
+- Did not forward `get_active_compression_failure_cooldown`: Hermes's turn-start preflight skips the engine's reset check while a summary cooldown is active, which would block the idle reset (it makes no summary call). The built-in compressor still applies the cooldown to its own summaries.
+- Fixed the awaiting-usage flag that Hermes sets after every compaction (including a fresh-context reset) staying set on the engine until the agent was rebuilt. It is now written to the built-in compressor, which clears it on the next real usage, so post-tool compression, the idle-compaction check, the real-usage floor and the cache-edge compaction no longer treat that agent as waiting for usage for the rest of its life.
+- Documented how `gap_minutes` is set and its prompt-cache cost trade-off, and added a section on the Hermes prompt-cache lifecycle (keep-alives, cache-edge compaction, order of events).
+- Added tests for the forwarding against the real `ContextCompressor` and the Hermes edge gate, and for an unforced `compress()` (as the cache-edge compaction calls it) on a conversation that ends with an unanswered human message (behaviour unchanged).
 
 ### 0.2.1
 

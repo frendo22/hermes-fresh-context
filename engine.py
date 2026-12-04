@@ -205,6 +205,57 @@ class FreshContextEngine(ContextEngine):
     def name(self) -> str:
         return "fresh-context"
 
+    # Compressor state that Hermes reads from agent.context_compressor (prompt-cache edge gate,
+    # turn preflight, compaction commit). These forward reads and writes to the wrapped compressor
+    # so Hermes sees and updates its real values. A missing attribute on the wrapped compressor
+    # raises AttributeError, so Hermes's getattr(..., default) reads fall back to their defaults.
+    # get_active_compression_failure_cooldown is deliberately not forwarded: Hermes's turn-start
+    # preflight skips should_compress_preflight() while it returns a cooldown, which would block
+    # the idle reset (it makes no summary call). The wrapped compress() still honours the cooldown.
+    @property
+    def awaiting_real_usage_after_compression(self) -> bool:
+        return self._compressor.awaiting_real_usage_after_compression
+
+    @awaiting_real_usage_after_compression.setter
+    def awaiting_real_usage_after_compression(self, value: bool) -> None:
+        self._compressor.awaiting_real_usage_after_compression = value
+
+    @property
+    def last_compression_rough_tokens(self) -> int:
+        return self._compressor.last_compression_rough_tokens
+
+    @last_compression_rough_tokens.setter
+    def last_compression_rough_tokens(self, value: int) -> None:
+        self._compressor.last_compression_rough_tokens = value
+
+    @property
+    def summary_target_ratio(self) -> float:
+        return self._compressor.summary_target_ratio
+
+    @summary_target_ratio.setter
+    def summary_target_ratio(self, value: float) -> None:
+        self._compressor.summary_target_ratio = value
+
+    @property
+    def tail_mode(self) -> str:
+        return self._compressor.tail_mode
+
+    @tail_mode.setter
+    def tail_mode(self, value: str) -> None:
+        self._compressor.tail_mode = value
+
+    @property
+    def tail_token_budget(self) -> int:
+        return self._compressor.tail_token_budget
+
+    @tail_token_budget.setter
+    def tail_token_budget(self, value: int) -> None:
+        self._compressor.tail_token_budget = value
+
+    @property
+    def _is_context_summary_message(self) -> Callable[[Any], bool]:
+        return self._compressor._is_context_summary_message
+
     def _sync_from_compressor(self) -> None:
         self.last_prompt_tokens = int(getattr(self._compressor, "last_prompt_tokens", 0) or 0)
         self.last_completion_tokens = int(

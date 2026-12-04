@@ -816,6 +816,143 @@ class TestFreshContextEngine(unittest.TestCase):
         self.assertEqual(cloned.context_length, 128000)
         self.assertEqual(engine.context_length, 200000)
 
+    def test_forwards_compressor_state_read_by_cache_edge_gate(self) -> None:
+        """Verify the edge gate and turn preflight see the wrapped compressor's state."""
+        from agent.context_compressor import ContextCompressor
+        from agent.prompt_cache_lifecycle import edge
+
+        real_comp = ContextCompressor(
+            model="test-model",
+            quiet_mode=True,
+            config_context_length=200000,
+        )
+        engine = FreshContextEngine(
+            config=FreshContextConfig(gap_minutes=60),
+            compressor=real_comp,
+            runtime_probe=FakeRuntimeProbe(),
+            clock=lambda: 1_700_000_000.0,
+        )
+        agent = types.SimpleNamespace(context_compressor=engine, _session_messages=[])
+
+        self.assertIs(engine.awaiting_real_usage_after_compression, False)
+        self.assertEqual(engine.last_compression_rough_tokens, 0)
+        self.assertEqual(engine.summary_target_ratio, real_comp.summary_target_ratio)
+        self.assertEqual(engine.tail_mode, real_comp.tail_mode)
+        self.assertEqual(engine.tail_token_budget, real_comp.tail_token_budget)
+        summary_msg = {
+            "role": "user",
+            "content": "[CONTEXT COMPACTION — REFERENCE ONLY] earlier turns",
+            "_compressed_summary": True,
+        }
+        self.assertTrue(engine._is_context_summary_message(summary_msg))
+        self.assertFalse(engine._is_context_summary_message({"role": "user", "content": "hi"}))
+        self.assertIsNone(edge._compressor_blocked(agent))
+
+        # Hermes assigns these on agent.context_compressor after a compaction commit
+        # (agent/conversation_compression.py); they must land on the wrapped compressor.
+        engine.awaiting_real_usage_after_compression = True
+        engine.last_compression_rough_tokens = 23000
+        self.assertIs(real_comp.awaiting_real_usage_after_compression, True)
+        self.assertEqual(real_comp.last_compression_rough_tokens, 23000)
+        self.assertNotIn("awaiting_real_usage_after_compression", vars(engine))
+        self.assertEqual(edge._compressor_blocked(agent), "awaiting_usage")
+        self.assertEqual(edge._compaction_baseline(agent), 23000)
+
+        # The next real usage clears the flag through the wrapped compressor.
+        engine.update_from_response(
+            {"prompt_tokens": 30000, "completion_tokens": 100, "total_tokens": 30100}
+        )
+        self.assertIs(engine.awaiting_real_usage_after_compression, False)
+        self.assertIsNone(edge._compressor_blocked(agent))
+
+        # Hermes writes these from config reloads and the auxiliary-context clamp.
+        engine.summary_target_ratio = 0.3
+        engine.tail_mode = "legacy"
+        engine.tail_token_budget = 12345
+        self.assertEqual(real_comp.summary_target_ratio, 0.3)
+        self.assertEqual(real_comp.tail_mode, "legacy")
+        self.assertEqual(real_comp.tail_token_budget, 12345)
+
+        # The summary-failure cooldown is not forwarded: Hermes's turn-start preflight would
+        # otherwise skip should_compress_preflight(), and the idle reset makes no summary call.
+        real_comp._summary_failure_cooldown_until = float("inf")
+        self.assertIsNotNone(real_comp.get_active_compression_failure_cooldown())
+        self.assertIsNone(
+            getattr(engine, "get_active_compression_failure_cooldown", lambda: None)()
+        )
+        self.assertIsNone(edge._compressor_blocked(agent))
+        messages = [
+            _msg("user", "Old message.", ts=1_700_000_000.0 - 2 * 3600),
+            _msg("assistant", "Old reply.", ts=1_700_000_000.0 - 2 * 3600 + 15),
+            _msg("user", "New question.", ts=1_700_000_000.0, persisted=False),
+        ]
+        self.assertTrue(engine.should_compress_preflight(messages))
+
+        # A compressor without these attributes keeps Hermes's getattr defaults.
+        bare_engine, _, _ = _make_engine()
+        bare_agent = types.SimpleNamespace(context_compressor=bare_engine, _session_messages=[])
+        self.assertIs(getattr(bare_engine, "awaiting_real_usage_after_compression", False), False)
+        self.assertEqual(getattr(bare_engine, "last_compression_rough_tokens", 0), 0)
+        self.assertIsNone(getattr(bare_engine, "get_active_compression_failure_cooldown", None))
+        self.assertIsNone(edge._compressor_blocked(bare_agent))
+        self.assertEqual(edge._compaction_baseline(bare_agent), 0)
+
+    def test_unforced_compress_on_transcript_ending_with_unanswered_human_message(self) -> None:
+        """compress() as the Hermes cache-edge compaction calls it (force=False, no focus) when the last message is an unanswered human turn."""
+        t0: float = 1_700_000_000.0
+        t_human: float = t0 + 2 * 3600
+        t_edge: float = t_human + 20 * 60
+        config = FreshContextConfig(gap_minutes=60)
+
+        # The gap is measured between the two human messages, not to the edge time, so the
+        # result is the reset the human turn's own preflight would have made.
+        engine, comp, _ = _make_engine(config=config, now=t_edge)
+        messages = [
+            _msg("system", "System prompt."),
+            _msg("user", "Check the build status.", ts=t0),
+            _msg("assistant", "The build passed.", ts=t0 + 15),
+            _msg("user", "Now deploy staging.", ts=t_human),
+        ]
+        out = engine.compress(messages)
+        self.assertEqual(comp.compress_calls, [])
+        self.assertEqual(engine.fresh_context_resets, 1)
+        self.assertEqual(engine._last_decision.gap_seconds, 2 * 3600)
+        self.assertEqual(out[0]["role"], "system")
+        self.assertEqual(out[-2]["content"], "The build passed.")
+        self.assertEqual(out[-1]["content"], "Now deploy staging.")
+        self.assertEqual(out[-1]["timestamp"], t_human)
+        self.assertNotIn("_db_persisted", out[-1])
+
+        # A second edge compaction on the already reset transcript has no earlier human
+        # message, so it delegates to the stock compressor instead of resetting again.
+        out_again = engine.compress(out)
+        self.assertEqual(engine._last_decision.reason, "no_previous_human_message")
+        self.assertEqual(engine.fresh_context_resets, 1)
+        self.assertEqual(len(comp.compress_calls), 1)
+        self.assertEqual(out_again[0]["content"], "[CONTEXT SUMMARY]: delegated size summary")
+
+        # Human messages closer than the gap: the edge time does not count, so it delegates.
+        engine2, comp2, _ = _make_engine(config=config, now=t0 + 6 * 3600)
+        close_messages = [
+            _msg("user", "Check the build status.", ts=t0),
+            _msg("assistant", "The build passed.", ts=t0 + 15),
+            _msg("user", "Now deploy staging.", ts=t0 + 30 * 60),
+        ]
+        engine2.compress(close_messages)
+        self.assertEqual(engine2._last_decision.reason, "gap_not_reached")
+        self.assertEqual(engine2.fresh_context_resets, 0)
+        self.assertEqual(len(comp2.compress_calls), 1)
+
+        # Pending state still blocks the reset at the edge.
+        busy_probe = FakeRuntimeProbe(
+            running_processes=[{"id": "p1", "command": "make deploy"}]
+        )
+        engine3, comp3, _ = _make_engine(config=config, probe=busy_probe, now=t_edge)
+        engine3.compress(messages)
+        self.assertEqual(engine3._last_decision.reason, "pending_state_blocks_reset")
+        self.assertEqual(engine3.fresh_context_resets, 0)
+        self.assertEqual(len(comp3.compress_calls), 1)
+
     def test_hermes_plugin_loader_loads_plugin_directory(self) -> None:
         """Verify Hermes's real context_engine loader recognizes and loads this plugin dir."""
         from plugins import context_engine as ce_loader
